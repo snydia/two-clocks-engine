@@ -30,7 +30,7 @@ Scope: one NVIDIA T4 GPU, one Qwen2.5-1.5B target model in FP16, at most eight
 active requests, and a 90 s replay deadline. Out of scope: multi-GPU, tensor
 parallelism, quantisation, and any change to the model weights.
 
-### As built: Milestone 2
+### As built: Milestones 2 and 3
 
 Milestone 2 is implemented and tested on CPU. `two_clocks/baseline.py` provides
 the target-only FIFO baseline. `two_clocks/oracle.py` provides the
@@ -42,13 +42,79 @@ synthetic and public-shaped traces. `benchmark/run_practice.py` runs the
 practice experiment. CPU fixtures and tests live in `tests/` and
 `tests/helpers/`.
 
-Milestone 3 is still planned: config, engine telemetry, the KV pool, prefix
-trie, scheduler, guard, engine, and adapter. Milestone 4 validation and T4
-measurement work is also planned. The architecture and interfaces below are
-the design for those future milestones unless they are marked as built.
+Milestone 3 is implemented. The module map and measured CPU verification are
+recorded in F and the Milestone 3 verification record below. Milestone 4
+validation and T4 measurement remain future work; design targets and T4
+predictions below are not measurements.
 
 The report file `report.pdf` is hand-typed by the participant and is not part of
 this document.
+
+### As built: Milestone 3
+
+The optimized path now uses `two_clocks/config.py` (`EngineConfig`, frozen;
+`TWO_CLOCKS_ABLATE` applies only to ablation), `telemetry.py`, `kv_pool.py`,
+`prefix_cache.py`, `scheduler.py`, `guard.py`, and `engine.py`. The pool owns
+batched decode KV; `ReqState` owns its prefill cache until prefill finishes;
+`PrefixTrie` owns only reusable prompt-chunk KV; tier-2/tier-3 caches are
+temporary `DynamicCache` objects, and sticky exact requests own `exact_cache`.
+`submission.py` is a thin adapter, and `benchmark/run_practice.py` routes
+optimized and ablation to `make_engine`.
+
+Implementation details that differ from a simple per-row guard walkthrough:
+
+- Decode still makes one width-8 forward per step over live rows. A live row
+  writes column `P + c - 1`, has `valid_len = P + c`, and masks columns at or
+  beyond that length. Idle rows write `SCRATCH_COL = 832` and attend only
+  column 0. The two-pass commit order is: first commit all rows with
+  `m1 >= eps1(d)` in slot order, then resolve the remaining rows through the
+  guard in slot order.
+- Tier 1 accepts the batch when `m1 >= eps1(d)`. Tier 2 reconstructs a
+  `DynamicCache` from pool columns `0..Lc-1`, overwrites `Lc`, and is exact at
+  `d == 0`: the prefix cache is oracle-exact, and the B=1 call sees the same
+  cache, token and call shape as the oracle, so its argmax is exact and
+  `exact_len` advances to `Lc+1`. For `d > 0`, tier 2 is accepted only when
+  `m2 >= eps2(d)`; otherwise tier 3 rebuilds from `exact_len` through `Lc` in
+  `d+1` teacher-forced calls. After two rebuilds the request stays sticky exact.
+- Prefill calls `prefill_budget(n_decoders, fallback_ran, skipped_last)`;
+  `n_decoders` is counted from requests still in `Phase.DECODE` after decode
+  passes. SRPF priority is `remaining_chunks - age_ms/300`.
+- Every trie chunk node stores the argmax after that chunk as `first_token`.
+  Consequently an interior matching boundary can serve a full hit and emit
+  that boundary's next token without rerunning the final chunk. Trie keys
+  remain exact chunk tuples and reuse remains prompt-only.
+- Step JSONL records are buffered and flushed only after the last admitted
+  request finishes and the queue is empty; an intermediate idle boundary in a
+  replay does not flush. `telemetry_snapshot()` flushes on demand.
+- `KVPool.load_from_cache` validates `0 <= length <= POOL_COLS` and that every
+  layer's key and value length is at least the requested length. Invalid
+  lengths raise `ValueError`; they are not silently clamped.
+
+The implemented telemetry includes `steps_total`, `step_wall_ms`,
+`decode_forwards_per_step`, `decode_batch_rows_hist`,
+`prefill_chunks_per_step_hist`, `prefill_chunk_tokens_hist`,
+`guard_rows_checked`, `guard_tier2_total`, `guard_tier3_total`,
+`guard_tier3_forwards`, `fallback_rate`, `margin_hist_by_d`,
+`exact_sticky_requests`, `flips_outside_band`, `paranoid_delta1_max_by_d`,
+prefix lookup/hit/saved-token/full-hit/node/byte/eviction counters, admission,
+queue and active maxima, commit totals/cap, per-request engine TTFT and maximum
+gap, and decode/prefill/guard phase timings. The public-shaped burst workload
+measured `prefix_hit_chunks = 8`, `prefix_saved_tokens = 1024`, and
+`prefix_full_hits = 4`, with all 288 emitted tokens matching the single-request
+oracle.
+
+Known gaps:
+
+- `two_clocks/margin_table.json` is still uncalibrated (`eps1 = 1.0` in all
+  buckets; `eps2["0"] = 0.0`).
+- TinyQwen CPU smoke has `fallback_rate = 1.0`; its margins are about
+  0.35–0.40, below the conservative epsilon. Optimized is slower than baseline
+  there; this is not a T4 latency claim.
+- Five CUDA-marked tests were skipped locally because this machine has no GPU.
+- T4 row-invariance, calibration, calibrated epsilon values, latency/makespan,
+  TTFT and guard gates are not verified. Run `benchmark/probe_row_invariance.py`
+  and `benchmark/calibrate_margin.py` on the participant's Colab T4.
+- The CPU smoke path uses TinyQwen and no tokenizer or network.
 
 ## 0. Ground facts
 
@@ -123,10 +189,9 @@ Public trace facts (tokenizer checked):
 3. **Emit admission tokens.** Read the first tokens of full hits with one `tolist()` call. Emit each one at once. A request with `n_out == 1` becomes `DONE` and frees its slot.
 4. **Decode forward (one).** Let `D` = decoding requests that are not in exact mode. If `batched_decode` is on and `D` is not empty, run one forward of fixed width 8 through `SlotBatchCache` (C.1). Rows that hold no decoding request are idle rows.
 5. **Argmax and tie-break.** On the GPU, compute for each row: `top1` id with the lowest-id rule, `v1`, `v2` and the margin `m1 = float32(v1) - float32(v2)` (B.4). Copy `[8]` ids and `[8]` margins to the host in one transfer.
-6. **Commit and emit.** For each row in slot order: if `m1 >= eps_tier1(d)`, commit the id, emit it at once, and advance the state. Collect the other rows as guard rows.
-7. **Guard fallbacks.** For each guard row in slot order, run tier 2 and, if needed, tier 3 (B.3). Emit each resolved token at once.
+6. **Two-pass commit and emit.** Pass one visits rows in slot order and commits/emits every row with `m1 >= eps_tier1(d)`. Pass two resolves every remaining row through tier 2 and, if needed, tier 3 (B.3), then emits it. Thus a later safe row is committed before any slower fallback row, matching the explicit batch-then-guard order.
 8. **Exact-mode decoders.** For each request in exact mode (ablation, or sticky exact), run one B=1 `oracle_forward` on its `exact_cache` and emit at once.
-9. **Prefill budget.** Compute `K` (A.3). Run up to `K` prefill chunks. Before each chunk, pick the request by SRPF with aging (C.2), then re-match the trie (lazy re-match). Run one `oracle_forward` on one request. Insert the chunk node into the trie. If the chunk is the final chunk, compute the first token, emit it at once, copy the KV into the slot, and set `phase = DECODE`.
+9. **Prefill budget.** Compute `K = prefill_budget(n_decoders, fallback_ran, skipped_last)`, where `n_decoders` counts requests still in `Phase.DECODE` after the decode passes. Run up to `K` prefill chunks. Before each chunk, pick the request by SRPF with aging (C.2), then re-match the trie (lazy re-match). Run one `oracle_forward` on one request. Insert the chunk node into the trie. If the chunk is the final chunk, compute the first token, emit it at once, copy the KV into the slot, and set `phase = DECODE`.
 10. **State advance.** For each commit: append the token, set `last_token`; when `len(committed) == n_out`, set `DONE`, free the slot and unpin trie nodes. Update telemetry.
 11. **Return.** Return `None`. The driver delivers new arrivals at the next call.
 
@@ -497,7 +562,10 @@ Decision rule for prompt-lookup (evaluate only after M4, only if a public Burst 
 
 ### D.2 JSONL step trace
 
-With `TWO_CLOCKS_TRACE=<path>`, the engine buffers one record per step in memory and writes the file only when the last request completes (no file I/O inside the timed loop). Record fields:
+With `TWO_CLOCKS_TRACE=<path>`, the engine buffers one record per step in
+memory and writes the file only after the last admitted request finishes and
+the queue is empty (no mid-replay idle-boundary flush and no file I/O inside
+the timed loop). `telemetry_snapshot()` flushes on demand. Record fields:
 
 ```json
 {"step": 17, "t_start_ms": 412.3, "t_end_ms": 449.8, "arrivals": ["b4"], "admitted": ["b4"],
@@ -604,14 +672,14 @@ General rules:
 | `oracle.py` | M2 — done | single-request oracle |
 | `request.py` | M2 — done | request validation and `ReqState` |
 | `baseline.py` | M2 — done | literal reference baseline engine |
-| `config.py` | M3 | `EngineConfig` |
-| `telemetry.py` | M3 | counters and JSONL trace |
-| `kv_pool.py` | M3 | `KVPool`, `SlotBatchCache`, `SlotDecodeLayer` |
-| `prefix_cache.py` | M3 | `PrefixTrie`, `TrieNode` |
-| `scheduler.py` | M3 | SRPF picker and prefill budget |
-| `guard.py` | M3 | `MarginTable`, tier 2 and tier 3 |
-| `engine.py` | M3 | `TwoClocksEngine`, `make_engine` |
-| `margin_table.json` | M3 | epsilon table (B.5) |
+| `config.py` | M3 — done | frozen `EngineConfig` |
+| `telemetry.py` | M3 — done | counters and buffered JSONL trace |
+| `kv_pool.py` | M3 — done | `KVPool`, `SlotBatchCache`, `SlotDecodeLayer` |
+| `prefix_cache.py` | M3 — done | `PrefixTrie`, `TrieNode` |
+| `scheduler.py` | M3 — done | SRPF picker and prefill budget |
+| `guard.py` | M3 — done | `MarginTable`, three-tier guard |
+| `engine.py` | M3 — done | `TwoClocksEngine`, `make_engine` |
+| `margin_table.json` | M3 — present, uncalibrated | initial epsilon table (B.5) |
 
 Signatures:
 
@@ -661,9 +729,9 @@ class BaselineEngine:
     def step(self, arrivals: list[dict], emit: Callable[[str, int], None]) -> None: ...
 def make_baseline(context) -> BaselineEngine: ...
 
-# M2 baseline: `ReqState.seq` records admission order. Each request owns one
-# `DynamicCache` in `prefill_cache` for both prefill chunks and decode.
-# `exact_cache` is reserved for the future optimized engine.
+# Baseline: `ReqState.seq` records admission order. In the optimized engine,
+# `prefill_cache` is released at prefill end; `exact_cache` is used for sticky
+# exact decode (and the ablation).
 
 # config.py
 @dataclass(frozen=True)
@@ -788,10 +856,10 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
 | `benchmark/metrics.py` | M2 — done | Nearest-rank p95, TTFT, worst-gap, makespan, exact-fraction, and median metrics. |
 | `benchmark/synthetic.py` | M2 — done | `make_trace(...)` for synthetic traces and `make_public_shaped(vocab_size)` for public-shaped traces. |
 | `benchmark/load_target.py` | M2 — done | `PracticeContext`, pinned target loader, and `load_tiny(seed=0, device="cpu")`. The tiny shape is vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64. |
-| `benchmark/run_practice.py` | M2 — done (optimized/ablation pending M3) | Practice CLI and schema output. M2 routes baseline, optimized, and ablation labels through the baseline factory. |
+| `benchmark/run_practice.py` | M2/M3 — done | Practice CLI and schema output. Baseline uses the reference factory; optimized and ablation use `two_clocks.engine.make_engine`. |
 | `benchmark/validate_results.py` | M4 | `validate(doc: dict, inputs: dict, *, require_t4: bool) -> list[str]`; `summarize(doc: dict, inputs: dict) -> str`; CLI: `PATH [--inputs public-inputs.json] [--require-t4] [--summary]`; exit 1 on any error. |
-| `benchmark/calibrate_margin.py` | M3 | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--smoke-cpu`. Procedure B.5. |
-| `benchmark/probe_row_invariance.py` | M3 | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
+| `benchmark/calibrate_margin.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--smoke-cpu`. Procedure B.5. |
+| `benchmark/probe_row_invariance.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
 | `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 | CLI: `--variant optimized`, `--config benchmark/mini_trace.json`, `--out results/mini_trace.json`, `--smoke-cpu`. Runs the burst part and the pressure part once each after warmup, checks exactness with the oracle, prints a per-request table (rid, scheduled ms, first commit ms, TTFT, max gap, exact) and the counters. |
 | `benchmark/t4_experiment.py` | M4 | CLI: `--all`, `--skip-calibration`, `--out-dir results`. Runs B.5 calibration (optional), `run_practice`, `validate_results --require-t4 --summary`, extra ablations, paranoid run, telemetry export. |
 
@@ -856,7 +924,8 @@ Peak memory per trial (CUDA): `make engine` → `torch.cuda.synchronize()` → `
 Helpers:
 
 - `tests/helpers/tiny_qwen.py`: `make_tiny_qwen(seed=0, vocab=256, hidden=64, layers=2, heads=4, kv_heads=2, intermediate=None) -> Qwen2ForCausalLM` (real HF model, random weights, CPU, fp32, SDPA). `benchmark/load_target.py:load_tiny` uses vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64.
-- `tests/helpers/scripted_lm.py`: `ScriptedCausalLM(config, rule, batch_delta=0.0, drift=0.0)`, where `rule(prefix_ids) -> [batch, vocab]` logits and `prefix_ids` is reconstructed from KV. It writes token ids into KV through `cache.update`, adds `batch_delta` to logits for batches larger than one, and adds `drift` to KV written by batched calls. M2 uses it for canary, tie-break, and EOS tests; tier-guard tests are planned for M3.
+- `tests/helpers/scripted_lm.py`: `ScriptedCausalLM(config, rule, batch_delta=0.0, drift=0.0)`, where `rule(prefix_ids) -> [batch, vocab]` logits and `prefix_ids` is reconstructed from KV. It writes token ids into KV through `cache.update`, adds `batch_delta` to logits for batches larger than one, and adds `drift` to KV written by batched calls. M2 uses it for canary, tie-break, and EOS tests; M3 exactness tests use `tests/helpers/drift_lm.py` for mask-aware injected batch and KV drift.
+- `tests/helpers/drift_lm.py`: mask-aware `DriftLM` with injected `batch_delta` and `kv_drift` for guard and exactness-matrix tests.
 - `tests/conftest.py`: fixtures for both models; `cuda` marker skip when `torch.cuda.is_available()` is false or the GPU is not a T4.
 
 | Test file | Milestone | What it proves |
@@ -869,17 +938,20 @@ Helpers:
 | `test_replay_driver.py` | M2 — done | ordering and fixture-index ties; `steady` removed; trigger at the first steady 4th commit; delayed release = trigger + offset (fractional); idle wait; stop rule; deadline; every callback violation |
 | `test_metrics.py` | M2 — done | nearest rank: n=12 gives 12th, n=4 gives 4th, n=20 gives 19th; makespan; worst gap |
 | `test_results_schema.py` | M2 — done (M4 extends) | smoke output passes the validator; each mutated field fails with a message |
-| `test_config.py` | M3 | variants differ only in `batched_decode`; `TWO_CLOCKS_ABLATE` ignored for optimized |
-| `test_telemetry.py` | M3 | counters move as specified; snapshot is JSON-safe; trace written only at the end |
-| `test_kv_pool.py` | M3 | slot batch logits equal per-row B=1 logits (TinyQwen, tolerance 1e-5; ScriptedCausalLM bitwise); idle rows and stale columns do not change live rows; no NaN |
-| `test_prefix_cache.py` | M3 | exact-key hits only; partial vs full key; near match shares only earlier chunks; pin, LRU eviction, budget; fresh trie per engine |
-| `test_scheduler.py` | M3 | SRPF order; aging overtakes after 300 ms per chunk; 1,800 ms bound; `K` rules |
-| `test_guard.py` | M3 | tier 1 commit; tier 2 at d=0 exact; tier 3 rebuild exact under drift; sticky after 2 rebuilds; artificial batched tie resolved to the lowest id; paranoid counters |
-| `test_engine_exactness_cpu.py` | M3 | optimized and ablation equal oracle on public-shaped and synthetic traces (TinyQwen and ScriptedCausalLM with `batch_delta` and `drift`); full prefix hits emit the correct first token |
-| `test_stress.py` (`slow`) | M3 | 200 random traces: exact output, at most 8 commits per request per step, at most 8 active, every request completes, no deadlock |
-| `test_fresh_state.py` | M3 | two engines give identical outputs and counters; second engine starts empty; no module-level mutable state (scan module globals for dict, list and set objects that change) |
-| `test_submission_adapter.py` | M3 | `submission.make_engine` returns fresh engines for both variants; rejects unknown variants; emits Python `int` |
-| `test_cuda_gated.py` (`cuda`) | M3 | on a T4: public traces, optimized and ablation equal oracle; paranoid `flips_outside_band = 0` |
+| `test_config.py` | M3 — done | variants differ only in `batched_decode`; `TWO_CLOCKS_ABLATE` ignored for optimized |
+| `test_telemetry.py` | M3 — done | counters move as specified; snapshot is JSON-safe; trace written only at the end |
+| `test_kv_pool.py` | M3 — done | slot batch logits equal per-row B=1 logits (TinyQwen, tolerance 1e-5; ScriptedCausalLM bitwise); idle rows and stale columns do not change live rows; no NaN |
+| `test_prefix_cache.py` | M3 — done | exact-key hits only; partial vs full key; near match shares only earlier chunks; pin, LRU eviction, budget; fresh trie per engine |
+| `test_scheduler.py` | M3 — done | SRPF order; aging overtakes after 300 ms per chunk; 1,800 ms bound; `K` rules |
+| `test_guard.py` | M3 — done | tier 1 commit; tier 2 at d=0 exact; tier 3 rebuild exact under drift; sticky after 2 rebuilds; artificial batched tie resolved to the lowest id; paranoid counters |
+| `test_exactness_guard.py` | M3 — done | five focused exactness-guard cases, including fallback and drift behavior |
+| `test_exactness_matrix.py` | M3 — done | 14 guard/exactness combinations using mask-aware injected batch and KV drift |
+| `test_engine_exactness_cpu.py` | M3 — done | optimized and ablation equal oracle on public-shaped and synthetic traces (TinyQwen and mask-aware DriftLM with `batch_delta` and `kv_drift`); full prefix hits emit the correct first token |
+| `test_engine_ordering.py` | M3 — done | safe batch commits precede guarded-row resolution |
+| `test_stress_engine.py` (`slow`) | M3 — done | stress traces: exact output, commit/active limits, completion and no deadlock |
+| `test_fresh_state.py` | M3 — done | two engines give identical outputs and counters; second engine starts empty; no module-level mutable state |
+| `test_submission_adapter.py` | M3 — done | `submission.make_engine` returns fresh engines for both variants; rejects unknown variants; emits Python `int` |
+| `test_cuda_gated.py` (`cuda`) | M3 — implemented, T4 not verified | on a T4: public traces, optimized and ablation equal oracle; paranoid `flips_outside_band = 0` |
 
 `filterwarnings = error` turns third-party warnings into failures. If transformers emits a known harmless warning, add a narrow `ignore` entry with the exact message and module, plus a comment. Do not add a broad ignore.
 
@@ -960,24 +1032,39 @@ The command prepares `public-inputs.json` when it is missing, refuses a non-T4 G
 
 ---
 
-## Milestone 2 verification
+## Milestone 3 verification
 
-- `/var/tmp/venv/bin/python -m pytest -q` → `122 passed`, zero warnings.
-- `/var/tmp/venv/bin/python benchmark/run_practice.py --smoke-cpu --out /var/tmp/practice-smoke.json` → schema-exact output and `exact=1.000` on all six workload/variant rows; about 8 seconds.
-- These are CPU-only results. No T4 measurement exists yet.
-- One real defect was found and fixed: the driver's double clock read made
-  `trigger_ms` later than the fourth commit. `tests/test_replay_driver.py`
-  asserts that the trigger equals the earliest fourth-commit timestamp, and
-  the envelope tests check delayed releases from that timestamp.
-
-### Known gaps entering M3
-
-- `optimized` and `ablation` still run the baseline.
-- `run_variant`'s CUDA peak-memory path and `tests/test_cuda_gated.py` are
-  unverified on a T4.
-- `benchmark/validate_results.py` is planned for M4.
-- `results/practice.json` must come from a Colab T4 run.
-- O2 remains open: `logits_to_keep` 0 versus 1.
+- Full suite after the M3 fixes: `230 passed, 5 skipped`, zero warnings, about
+  337 s. The five skipped tests are CUDA-marked; this machine has no GPU.
+  Before M3 fixes the M2 baseline was `122 passed`; the first M3 pass was
+  `227 passed, 5 skipped`.
+- `benchmark/run_practice.py --smoke-cpu`: `exact = 1.000` on all six
+  workload/variant rows (burst/pressure × baseline/optimized/ablation).
+  Batched decode vs per-row B=1 `oracle_forward` had max absolute difference
+  `1.49e-07` on TinyQwen fp32; the row-invariance prototype measured
+  `1.192e-7`.
+- The initial conservative table gives `fallback_rate = 1.0` for TinyQwen:
+  its margins are about 0.35–0.40 against `eps1 = 1.0`. Optimized is slower
+  than baseline in this CPU smoke. Neither observation is a T4 latency claim.
+- Engine exactness tests include five tests in `test_exactness_guard.py`, 14
+  in `test_exactness_matrix.py`, and three slow stress tests in
+  `test_stress_engine.py` (441 s). A designed 24-request trace measured
+  `prefix_hit_chunks = 8`, `prefix_saved_tokens = 1024`, `prefix_full_hits = 2`,
+  `active_max = 8`, `max_queue_len = 16`, and
+  `max_commits_per_request_per_step = 2`. A separate public-shaped burst
+  assertion reaches four full hits; the complete workload emitted 288 oracle-
+  matching tokens. A paranoid drifting trace measured
+  `flips_outside_band = 0` and five tier-2 rows.
+- The envelope smoke (24 requests × 768-token prompts × 64 output tokens) took
+  3.76 s optimized and 2.22 s ablation on TinyQwen, under the 90 s replay
+  limit. This is CPU-only.
+- T4 row-invariance, calibration, calibrated epsilon values, latency/makespan,
+  TTFT and guard gates are not verified. The current margin table is
+  uncalibrated. The CPU smoke uses TinyQwen without tokenizer or network.
+- The earlier replay-driver fix remains covered: `trigger_ms` equals the
+  earliest fourth-commit timestamp, with delayed releases based on that time.
+- `benchmark/validate_results.py` and the T4 experiment remain M4 work; the
+  official T4 `results/practice.json` is not yet measured.
 
 ## H. Risk register
 
