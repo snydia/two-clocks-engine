@@ -62,8 +62,26 @@ class KVPool:
     # -- copy helpers -------------------------------------------------------
 
     def load_from_cache(self, slot: int, cache, length: int) -> None:
-        """Copy the first ``length`` columns of a contiguous cache into ``slot``."""
-        count = min(int(length), int(cache.layers[0].keys.shape[-2]))
+        """Copy the first ``length`` columns of a contiguous cache into ``slot``.
+
+        Strict validation: ``length`` must be within the pool column count and
+        every layer must hold at least ``length`` key and value positions.
+        """
+        length = int(length)
+        if length < 0 or length > self.cols:
+            raise ValueError(
+                f"slot {slot}: length {length} is outside 0..{self.cols}"
+            )
+        for layer_idx, layer in enumerate(cache.layers):
+            key_len = int(layer.keys.shape[-2])
+            value_len = int(layer.values.shape[-2])
+            if key_len < length or value_len < length:
+                raise ValueError(
+                    f"slot {slot}: layer {layer_idx} has key length "
+                    f"{key_len} and value length {value_len}, both must be "
+                    f">= requested length {length}"
+                )
+        count = length
         for layer_idx, layer in enumerate(cache.layers):
             self.tensor[layer_idx, 0, slot, :, :count, :].copy_(
                 layer.keys[0, :, :count, :]

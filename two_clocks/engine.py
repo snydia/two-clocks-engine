@@ -129,6 +129,9 @@ class TwoClocksEngine:
         self._clock_origin: float | None = None
         self._skipped_last = False
         self._trace_flushed_steps = -1
+        # Admitted requests that have not finished yet (DESIGN D.2).  The
+        # trace is flushed only when this reaches zero with an empty queue.
+        self._outstanding = 0
 
     # -- clock --------------------------------------------------------------
 
@@ -147,18 +150,20 @@ class TwoClocksEngine:
         return None
 
     def _unpin(self, req: ReqState) -> None:
-        pinned = getattr(req, "pinned", None)
-        if pinned:
-            self.trie.unpin(pinned)
+        if req.pinned:
+            self.trie.unpin(req.pinned)
             req.pinned = []
 
     def _finish(self, req: ReqState) -> None:
         """Mark ``req`` done and release its slot and trie pins."""
         req.phase = Phase.DONE
+        req.pending_token = None
+        req.pending_logits = None
         self._unpin(req)
         if req.slot is not None:
             self.slots[req.slot] = None
             req.slot = None
+        self._outstanding -= 1
 
     def _commit(
         self,
@@ -200,7 +205,6 @@ class TwoClocksEngine:
     ) -> tuple[ReqState, Any] | None:
         """Admit one request and return its full-hit first-token tensor."""
         req.n_chunks = len(chunk_bounds(req.P))
-        req.pinned = []
 
         self.telemetry.prefix_lookups += 1 if self.trie.enabled else 0
         nodes = (
@@ -333,6 +337,7 @@ class TwoClocksEngine:
             )
             self._seq += 1
             self.seen.add(rid)
+            self._outstanding += 1
             self.telemetry.note_arrival(rid, req.t_seen_ms)
             self.queue.append(req)
             arrival_ids.append(rid)
@@ -412,25 +417,43 @@ class TwoClocksEngine:
             decode_ms = (time.perf_counter() - decode_start) * 1000.0
             self.telemetry.on_decode(len(live_rows), 1, decode_ms)
 
+            # Read each row's candidate, margin and drift before any commit:
+            # a tier-1 commit only changes its own request's state, so the
+            # guarded rows' ``d`` values stay exact across the two passes.
+            checked: list[tuple[int, ReqState, int, float, int]] = []
             for slot, req in live_rows:
                 committed = len(req.committed)
                 lc = req.P + committed - 1
                 d = lc - int(req.exact_len)
-                margin = float(margin_host[slot])
-                candidate = int(id_host[slot])
+                checked.append(
+                    (slot, req, int(id_host[slot]), float(margin_host[slot]), d)
+                )
+
+            # Pass 1 (DESIGN A.2 step 6): commit every row whose margin clears
+            # ``eps1(d)``, in slot order, before any fallback forward runs.
+            guarded: list[tuple[int, ReqState, int, float, int]] = []
+            for slot, req, candidate, margin, d in checked:
                 if (
                     not self.cfg.paranoid
                     and margin >= self.table.eps_tier1(d)
                 ):
+                    self.telemetry.record_margin(d, margin)
                     self._commit(
                         req, candidate, step_commits, emit, emits
                     )
                     continue
+                guarded.append((slot, req, candidate, margin, d))
+
+            # Pass 2 (DESIGN A.2 step 7): resolve the remaining rows through
+            # the guard, in slot order.  ``Guard.resolve`` records the margin.
+            for slot, req, candidate, margin, d in guarded:
                 req.pending_token = candidate
                 req.pending_logits = logits[slot]
                 guard_start = time.perf_counter()
                 token, tier = self.guard.resolve(req, margin)
                 guard_ms += (time.perf_counter() - guard_start) * 1000.0
+                req.pending_token = None
+                req.pending_logits = None
                 fallback_ran = True
                 fallbacks.append(
                     {
@@ -460,8 +483,14 @@ class TwoClocksEngine:
             self.telemetry.on_decode(0, len(exact_rows), exact_ms)
             decode_ms += exact_ms
 
-        # 9. Prefill budget and the chunk loop.
-        n_decoders = len(live_rows) + len(exact_rows)
+        # 9. Prefill budget and the chunk loop.  Count the requests still in
+        # DECODE after the decode passes, so requests that finished in this
+        # step do not shrink the budget (DESIGN A.3).
+        n_decoders = sum(
+            1
+            for req in self.slots
+            if req is not None and req.phase is Phase.DECODE
+        )
         budget = prefill_budget(
             n_decoders, fallback_ran, self._skipped_last, self.cfg
         )
@@ -508,9 +537,10 @@ class TwoClocksEngine:
             final = pick.next_chunk == pick.n_chunks - 1
             if self.trie.enabled:
                 chunk_kv = extract_chunk_kv(pick.prefill_cache, start, end)
-                first_token = (
-                    argmax_lowest(chunk_rows[-1]) if final else None
-                )
+                # A chunk node's first token is the token after that chunk,
+                # final chunk or not (DESIGN C.3), so a prompt that ends on
+                # this boundary can take a full hit and emit it.
+                first_token = argmax_lowest(chunk_rows[-1])
                 node = self.trie.insert(
                     pick.trie_node,
                     tuple(int(token) for token in pick.prompt[start:end]),
@@ -519,6 +549,11 @@ class TwoClocksEngine:
                     step_no,
                 )
                 pick.trie_node = node
+                if not final:
+                    # Keep the node ``pick.trie_node`` points at alive even
+                    # under a tight ``prefix_budget_bytes``.
+                    self.trie.pin([node])
+                    pick.pinned.append(node)
             pick.next_chunk += 1
             prefill_records.append(
                 {
@@ -567,10 +602,13 @@ class TwoClocksEngine:
         }
         self.telemetry.on_step(t_start, t_end, record)
 
-        # Flush the buffered trace at the idle boundary (DESIGN D.2).
+        # Flush the buffered trace only when the last admitted request has
+        # finished and nothing is queued (DESIGN D.2).  The mid-replay idle
+        # boundary is deliberately silent: arrivals may follow it.
         if (
-            not self.queue
-            and active == 0
+            self.seen
+            and self._outstanding == 0
+            and not self.queue
             and self.telemetry.steps_total != self._trace_flushed_steps
         ):
             self.telemetry.flush_trace()
