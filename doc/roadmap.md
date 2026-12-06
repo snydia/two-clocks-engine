@@ -77,6 +77,12 @@ M2 exit check: `pip install -r requirements-dev-cpu.txt && pytest -q && python b
 
 ## Milestone 3: Optimized and ablation engine, telemetry, CPU tests
 
+Status: complete on CPU. The engine, guard, KV pool, prefix trie, scheduler and
+telemetry are in commit `87dc7af`, with the review fixes and exactness, stress
+and ordering tests in `bc93b57`, and the as-built notes in `doc/DESIGN.md`.
+Full suite: 230 passed, 5 CUDA tests skipped. The T4 gate results below remain
+"not verified" until the participant runs the probe and calibration on Colab.
+
 1. **[parallel] Config, telemetry and margin table.** Create `two_clocks/config.py`, `two_clocks/telemetry.py`, `two_clocks/margin_table.json`.
    - Acceptance: `EngineConfig.from_variant("ablation")` differs from `"optimized"` only in `batched_decode`; the margin table loads and has the initial conservative values.
    - Verify: `pytest -q tests/test_config.py tests/test_telemetry.py`.
