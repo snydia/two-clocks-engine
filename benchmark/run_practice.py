@@ -1,8 +1,8 @@
 """Practice experiment runner.
 
-M2 wires the literal baseline as all three variants.  ``optimized`` and
-``ablation`` print a "not implemented yet" line until Milestone 3 replaces
-their factories; until then every variant must produce identical tokens.
+``baseline`` is the literal reference engine.  ``optimized`` and ``ablation``
+run the Two Clocks engine from ``two_clocks.engine``; the only difference
+between them is the ``batched_decode`` switch in ``EngineConfig`` (DESIGN C.4).
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from benchmark.replay import TrialRecord, run_variant
 from benchmark.synthetic import make_public_shaped
 from two_clocks.baseline import make_baseline
 from two_clocks.constants import TARGET_ID, TARGET_REVISION
+from two_clocks.engine import make_engine
 from two_clocks.oracle import oracle_generate
 
 VARIANTS = ("baseline", "optimized", "ablation")
@@ -150,15 +151,14 @@ def main(argv: list[str] | None = None) -> int:
     def baseline_factory():
         return make_baseline(context)
 
+    def engine_factory(variant):
+        return lambda: make_engine(context, variant)
+
     factories = {"baseline": baseline_factory}
     for variant in variants:
         if variant == "baseline":
             continue
-        print(
-            f"{variant}: not implemented yet (Milestone 3); "
-            "running the baseline engine"
-        )
-        factories[variant] = baseline_factory
+        factories[variant] = engine_factory(variant)
 
     results: dict[str, dict[str, list[TrialRecord]]] = {}
     references: dict[str, dict[str, list[int]]] = {}

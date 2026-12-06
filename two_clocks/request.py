@@ -47,6 +47,11 @@ class ReqState:
     exact_mode: bool = False
     exact_cache: Any = None
     seq: int = 0
+    # The batched candidate token and its logits row, handed to the guard by
+    # the engine.  Both stay ``None`` until a batched decode row needs a
+    # fallback; the guard reads them instead of recomputing the candidate.
+    pending_token: int | None = None
+    pending_logits: Any = None
 
 
 def _is_plain_int(value: object) -> bool:
