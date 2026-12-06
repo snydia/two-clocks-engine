@@ -197,11 +197,13 @@ def main(argv: list[str] | None = None) -> int:
         baseline = results[workload].get("baseline")
         reference = references[workload]
         for variant in variants:
-            if variant == "baseline":
-                continue
             trials = results[workload][variant]
             for index, trial in enumerate(trials):
-                if baseline is not None and index < len(baseline):
+                if (
+                    variant != "baseline"
+                    and baseline is not None
+                    and index < len(baseline)
+                ):
                     if trial.token_ids != baseline[index].token_ids:
                         failed = True
                         print(

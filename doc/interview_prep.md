@@ -1,38 +1,78 @@
 # Live walkthrough
 
-Use the seven beats in order. Each beat takes about 40 seconds. The source paths below are the planned M2–M4 interfaces in `doc/DESIGN.md`. Milestone 1 has no engine implementation yet. Do not claim that a T4 result exists until `results/practice.json` and its validation are complete.
+Use the seven beats in order. Each beat takes about 40 seconds. M2 baseline,
+oracle, replay driver, and metrics can be shown today. Batched decode, the
+guard, SRPF, prefix reuse, and the optimized ablation are planned for M3. Do
+not present planned files or behavior as implemented. No T4 result exists yet.
 
-## Beat 1 — Problem and the two clocks (0:00–0:40)
+## Beat 1 — Problem and the two clocks (0:00–0:40) — Show today
 
-Show `two_clocks/engine.py`, `TwoClocksEngine.step`. We serve new requests and active streams on one T4. The first clock is time to first token. The second clock is the gap between tokens in an active stream. A long prompt can delay a stream. A decode-only policy can make new requests wait. The reference runs one decode token per active request, then one prompt chunk. Our step keeps that order of concern: decode first, then prefill. It releases work after one bounded scheduler iteration, so the driver can deliver new arrivals. The engine supports at most eight active slots and queues excess requests.
+Show `two_clocks/baseline.py`, `BaselineEngine.step`, and
+`benchmark/replay.py`, `run_replay`. The baseline admits requests FIFO up to
+eight active slots. In each step, it decodes existing streams, then runs one
+chunk for the oldest prefill request. `benchmark/metrics.py` measures first
+token time and stream gaps. These are the two clocks: time to first token and
+the gap between tokens in an active stream. The M2 baseline is target-only and
+uses one request per forward. The engine interface and replay policy exist;
+the optimized engine does not.
 
-## Beat 2 — Exactness constraint (0:40–1:20)
+## Beat 2 — Exactness constraint (0:40–1:20) — Show today
 
-Show `two_clocks/exact_call.py`, `oracle_forward`, and `two_clocks/greedy.py`, `argmax_lowest`. Every emitted token must equal the single-request oracle token at that position. The lowest token ID wins a tie, and EOS does not stop generation. Prefill uses one request and a 128-token chunk at the oracle's chunk positions. It does not pad or batch prompt rows. This keeps each prefill call's shape and cache path the same as the oracle. Decode batching changes shapes, so it needs a guard. We must also confirm the oracle call shape with the official canary. The current design sets `ORACLE_LOGITS_TO_KEEP = 0`; it does not claim a measured canary result yet.
+Show `two_clocks/exact_call.py`, `oracle_forward`, `two_clocks/oracle.py`, and
+`two_clocks/greedy.py`, `argmax_lowest`. The oracle and baseline share the same
+forward helper and fixed 128-token prefill chunks. The first token comes from
+the final chunk's last logits row. The lowest token ID wins a tie, and EOS does
+not stop generation. Show `tests/test_oracle.py`, `tests/test_baseline.py`, and
+`tests/test_canary.py`; `tests/helpers/scripted_lm.py` defines `canary_rule()`
+and `canary_model()`. `logits_to_keep=0` is the current setting; O2, the choice
+between 0 and 1 for the target, remains open.
 
-## Beat 3 — Batched-decode path (1:20–2:00)
+## Beat 3 — Batched-decode path (1:20–2:00) — Planned for M3
 
-Show `two_clocks/kv_pool.py`, `SlotBatchCache.update`, and `two_clocks/engine.py`, `TwoClocksEngine.step`. The pool has eight rows. A live slot supplies its last committed token, position and valid cache length. An idle row writes only to the scratch column. One width-eight forward can serve several streams. The pool owns decode KV; the per-step cache object only gives the model views and write indices. We use right padding because each column equals its token position. The batch can still change floating-point reduction order. That is why this forward proposes tokens; it does not get an unconditional exactness claim.
+Show the design in `doc/DESIGN.md`, C.1 and F.1. The planned files are
+`two_clocks/kv_pool.py` and `two_clocks/engine.py`. They do not exist yet. The
+planned pool has eight rows and one batched decode forward. Do not show a live
+pool or claim batch performance today. M2 uses `BaselineEngine.step` with
+batch size one.
 
-## Beat 4 — Margin guard and KV drift (2:00–2:40)
+## Beat 4 — Margin guard and KV drift (2:00–2:40) — Planned for M3
 
-Show `two_clocks/guard.py`, `Guard.resolve`, and `benchmark/calibrate_margin.py`. The first tier accepts a batched token only when its top-two margin is at least epsilon. A small margin triggers a B=1 check. If earlier batch steps changed KV, that B=1 check still reads drifted KV. Tier 3 rebuilds from the exact prefix and teacher-forces committed tokens. After two rebuilds, the request stays in exact mode. The flip bound says a flip needs margin at most `2δ`, where `δ` bounds each logit's deviation. We choose `4 × Δmax`: twice the bound, with safety factor two. Show `guard_tier2_total`, `guard_tier3_total`, `fallback_rate`, and paranoid `flips_outside_band`.
+Show the design in `doc/DESIGN.md`, B.3–B.7. The planned files are
+`two_clocks/guard.py` and `benchmark/calibrate_margin.py`; neither is
+implemented yet. The design has three tiers: batched margin check, B=1 check
+on current KV, then exact rebuild. Do not claim guard counters or calibration
+results. M2 only verifies the oracle-shaped baseline and lowest-ID tie-break.
 
-## Beat 5 — Prefill scheduling (2:40–3:20)
+## Beat 5 — Prefill scheduling (2:40–3:20) — Baseline today; SRPF planned
 
-Show `two_clocks/scheduler.py`, `PrefillScheduler.pick` and `prefill_budget`. The chunk stays fixed at 128 tokens because the oracle uses that chunk grid; changing chunk size can change logits and KV. Scheduling changes which request gets the next exact chunk, not the chunk's shape. SRPF selects the request with the fewest remaining chunks, adjusted by age. Each 300 ms of age reduces its priority by one chunk. This stops new short prompts from starving an old long prompt. With decoders, we run one prefill chunk per step. If no decoder exists, we can run two chunks, with a 120 ms stop bound. Show `prefill_chunks_per_step_hist` and the JSONL `prefill` order.
+Show `two_clocks/baseline.py` and `two_clocks/exact_call.py` today. The baseline
+uses FIFO prefill selection and one 128-token chunk per step. SRPF and aging
+are planned in `two_clocks/scheduler.py`; that file does not exist yet. The
+fixed chunk grid is already shared with `two_clocks/oracle.py`. Do not claim
+SRPF order or aging counters as current behavior.
 
-## Beat 6 — Prefix reuse (3:20–4:00)
+## Beat 6 — Prefix reuse (3:20–4:00) — Planned for M3
 
-Show `two_clocks/prefix_cache.py`, `PrefixTrie.match`, and `TwoClocksEngine.step`. The trie keys each chunk by its full token tuple and its chunk position. A matching prefix has the same earlier tokens, chunk boundaries and forward shapes as the oracle. We share prompt KV only. We never share decode KV, because batch decode may drift. A full hit also stores the final chunk's first-token argmax. The engine can emit that token without another forward: the earlier exact final-chunk call already computed the oracle logits. Reuse exists only inside one engine instance. Show `prefix_saved_tokens`, `prefix_full_hits`, and `test_prefix_cache.py`.
+Show the design in `doc/DESIGN.md`, C.3. `two_clocks/prefix_cache.py` and
+`TwoClocksEngine` are planned, not implemented. The design uses a trie keyed by
+full 128-token chunks and reuses prompt KV only. Do not claim prefix hits,
+saved tokens, or full-hit first-token reuse today. The M2 baseline has no
+prefix cache.
 
-## Beat 7 — Result and ablation (4:00–4:40)
+## Beat 7 — Results and ablation (4:00–4:40) — CPU smoke today; variants planned
 
-Show `benchmark/validate_results.py`, `summarize`, then `benchmark/run_practice.py` output. Compare baseline, optimized and ablation on the same public traces. The judged ablation turns off batched decode only. It keeps SRPF, the chunk size, prefix reuse and the step policy. This tests whether batching caused the gain, while its B=1 decode is exact by construction. The design simulation predicts Burst p95 TTFT improvements of about 3.5–4.2 times and Pressure worst-gap improvements of about 2.7–3.4 times. These are predictions, not T4 measurements. Use measured medians and counters only after a T4 run passes exactness and guards. Name any difference from the prediction and show its counter.
+Show `benchmark/run_practice.py` and its CPU smoke output. It reports six rows
+with `exact=1.000`; in M2, `baseline`, `optimized`, and `ablation` all call the
+baseline factory. The real optimized engine and controlled ablation are planned
+for M3. `benchmark/validate_results.py` is planned for M4. These are CPU-only
+results; no T4 measurement exists. Do not present the design's predicted
+speedups as measured results.
 
 # Architecture decision records
 
 There are seven trade-off tables in section E of `doc/DESIGN.md`. These seven ADRs map one-to-one to those tables. ADR 8 records the fixed chunk-size choice in section C.2.
+
+ADRs 1–8 describe planned M3/M4 mechanisms. Their proof references are design targets, not evidence that those modules exist today. ADR 9 records the M2 implementation.
 
 ### ADR 1 — Batch decode, not prefill
 
@@ -98,7 +138,25 @@ There are seven trade-off tables in section E of `doc/DESIGN.md`. These seven AD
 - **Consequence:** Prefill stays oracle-shaped. Scheduler flexibility does not alter token computation.
 - **Proof:** `two_clocks/exact_call.py`, `chunk_bounds` and `oracle_forward`; `prefill_chunk_tokens_hist`, `test_oracle.py`, and `test_engine_exactness_cpu.py`.
 
+### ADR 9 — Use one oracle-shaped forward for every exact path
+
+- **Context:** The baseline and oracle must use the same model call shape before
+  any optimized exact path can rely on that reference.
+- **Decision:** Share `oracle_forward` from `two_clocks/exact_call.py` between
+  `two_clocks/baseline.py` and `two_clocks/oracle.py`. Use
+  `argmax_lowest` for every greedy choice.
+- **Alternatives rejected:** Give the baseline a separate forward
+  implementation; use untied `torch.argmax`.
+- **Consequence:** One call contract controls cache use and logits retention.
+  The explicit tie-break keeps equal maxima deterministic.
+- **Proof:** `tests/test_baseline.py`, `tests/test_oracle.py`, and
+  `tests/test_greedy.py`; `benchmark/metrics.py`, `exact_fraction`; the CPU
+  smoke reports exact fraction `1.000` on all six rows. CPU-only, T4 not
+  verified.
+
 # Likely judge questions
+
+Questions 1–19 include planned M3/M4 mechanisms. For any module not listed as built in the walkthrough, describe the design only; do not claim a current implementation or measurement.
 
 1. **Why is a batched forward not bit-exact?** The row count and mask can change GEMM, RMSNorm and SDPA reduction order. Small logit changes can change an argmax. See `two_clocks/kv_pool.py`, `SlotBatchCache.update`; `test_kv_pool.py` measures row differences.
 
@@ -145,3 +203,7 @@ There are seven trade-off tables in section E of `doc/DESIGN.md`. These seven AD
 - **Does the aging formula fit every arrival pattern?** It bounds prefill selection under the stated six-chunk prompt limit, but admission is FIFO and slots can stay occupied until output completion. Test more than eight queued requests with `test_scheduler.py` and `test_stress.py`; inspect `max_queue_len` and TTFT.
 - **Is the 90-second deadline proven for every valid trace?** No. The design has estimates and a timeout test, not a formal runtime bound. Run largest-envelope synthetic traces; check `ReplayTimeout`, `step_wall_ms` and total replay time in `benchmark/replay.py`.
 - **Are the speedups established on a T4?** Not in Milestone 1. The public-trace figures are simulations. Do not report them as measurements. Run calibration, three trials and validation on a T4; cite `results/practice.json`, `fallback_rate`, prefix counters and the metric summary.
+
+20. **How do you prove the baseline and oracle agree before reading timing results?** `benchmark/run_practice.py` builds per-request references with `oracle_generate` before replay and reports `exact_fraction` from the full token lists. `tests/test_baseline.py` compares baseline outputs with the oracle, and `tests/test_oracle.py` checks the oracle chunk path. I accept a timing only when `exact_fraction` is `1.000`; the CPU smoke reports `exact=1.000` for all six workload/variant rows. CPU-only, T4 not verified.
+
+21. **How do you reproduce the Pressure trigger and delayed releases?** `benchmark/replay.py`, `run_replay`, records one callback timestamp and assigns it to `trigger_ms` on the earliest steady fourth commit; delayed requests release at `trigger_ms + offset`. `tests/test_replay_driver.py::test_pressure_trigger_and_delayed_releases` checks both the exact timestamp and a fractional offset. `tests/test_envelope.py::test_pressure_trigger_and_release_order` checks the same rule across the fixture. CPU-only, T4 not verified.

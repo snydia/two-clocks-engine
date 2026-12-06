@@ -25,7 +25,7 @@ from transformers.cache_utils import DynamicCache
 Rule = Callable[[list[list[int]]], torch.Tensor]
 
 
-def _qr_config(config: Any) -> Qwen2Config:
+def _to_qwen_config(config: Any) -> Qwen2Config:
     """Return a real transformer config so ``DynamicCache(config=...)`` works."""
     if hasattr(config, "get_text_config"):
         return config
@@ -53,7 +53,7 @@ class ScriptedCausalLM:
         batch_delta: float = 0.0,
         drift: float = 0.0,
     ) -> None:
-        self.config = _qr_config(config)
+        self.config = _to_qwen_config(config)
         self.rule = rule
         self.batch_delta = float(batch_delta)
         self.drift = float(drift)
@@ -122,6 +122,8 @@ class ScriptedCausalLM:
             logits_row = logits_row + self.batch_delta
         vocab = int(self.config.vocab_size)
         logits = logits_row.unsqueeze(1).expand(batch, seq, vocab).clone()
+        if logits_to_keep > 0:
+            logits = logits[:, -logits_to_keep:, :]
         return SimpleNamespace(logits=logits)
 
 

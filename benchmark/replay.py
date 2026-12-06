@@ -150,13 +150,16 @@ def run_replay(
     def all_complete() -> bool:
         return all(counts[rid] == n_out[position[rid]] for rid in ids)
 
-    while True:
-        now_ms = (clock() - t0) * 1000.0
-        if now_ms > deadline_s * 1000.0:
+    def check_deadline(at_ms: float) -> None:
+        if at_ms > deadline_s * 1000.0:
             raise ReplayTimeout(
                 f"replay exceeded {deadline_s:.1f} s deadline "
-                f"(elapsed {now_ms:.3f} ms)"
+                f"(elapsed {at_ms:.3f} ms)"
             )
+
+    while True:
+        now_ms = (clock() - t0) * 1000.0
+        check_deadline(now_ms)
 
         due: list[tuple[float, int]] = []
         for index, rid in enumerate(ids):
@@ -189,6 +192,7 @@ def run_replay(
         if arrivals is not None:
             engine.step(arrivals, make_emit({}))
             steps += 1
+            check_deadline((clock() - t0) * 1000.0)
             if all_complete():
                 break
             continue
@@ -196,6 +200,7 @@ def run_replay(
         if active:
             engine.step([], make_emit({}))
             steps += 1
+            check_deadline((clock() - t0) * 1000.0)
             if all_complete():
                 break
             continue
@@ -215,17 +220,13 @@ def run_replay(
                 next_release = release
 
         if next_release is None:
-            steady_active = any(
-                steady[index]
-                and ids[index] in sent
-                and counts[ids[index]] < n_out[index]
-                for index in range(len(ids))
-            )
-            if steady_active:
-                continue
             raise RuntimeError("pressure trigger never fired")
 
-        sleep(max(0.0, next_release - now_ms) / 1000.0)
+        # Never sleep past the deadline: wake at the deadline so the next
+        # iteration's check raises ``ReplayTimeout``.
+        idle_s = max(0.0, next_release - now_ms) / 1000.0
+        remaining_s = max(0.0, deadline_s - now_ms / 1000.0)
+        sleep(min(idle_s, remaining_s))
 
     ordered = {rid: token_ids[rid] for rid in ids}
     scheduled = {rid: float(release_ms[rid]) for rid in ids}

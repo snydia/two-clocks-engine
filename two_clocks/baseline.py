@@ -9,7 +9,6 @@ variant.
 
 from __future__ import annotations
 
-import time
 from collections import deque
 
 import torch
@@ -33,7 +32,6 @@ class BaselineEngine:
         self.slots: list[ReqState | None] = [None] * max_active
         self.seen: set[str] = set()
         self._seq = 0
-        self._t0 = time.perf_counter()
 
     def _first_free_slot(self) -> int | None:
         for index, occupant in enumerate(self.slots):
@@ -56,7 +54,6 @@ class BaselineEngine:
 
     def step(self, arrivals: list[dict], emit) -> None:
         # 1. Ingest.
-        now = time.perf_counter()
         for arrival in arrivals:
             validate_request(arrival, self.vocab_size, self.seen)
             req = ReqState(
@@ -65,7 +62,6 @@ class BaselineEngine:
                 P=len(arrival["prompt_ids"]),
                 n_out=int(arrival["output_tokens"]),
                 seq=self._seq,
-                t_seen_ms=(now - self._t0) * 1000.0,
             )
             self._seq += 1
             self.seen.add(req.rid)

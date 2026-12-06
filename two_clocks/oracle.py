@@ -25,7 +25,7 @@ def oracle_generate(
     device: str,
     return_logits: bool = False,
 ) -> OracleResult:
-    """Greedy mock-model/target generation for one request.
+    """Greedy single-request target generation.
 
     Prefill runs one ``chunk_bounds`` forward at a time; the first token is the
     lowest-id argmax of the final chunk's last logits row.  Each later token is

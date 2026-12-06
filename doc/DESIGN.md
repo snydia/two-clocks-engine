@@ -30,6 +30,23 @@ Scope: one NVIDIA T4 GPU, one Qwen2.5-1.5B target model in FP16, at most eight
 active requests, and a 90 s replay deadline. Out of scope: multi-GPU, tensor
 parallelism, quantisation, and any change to the model weights.
 
+### As built: Milestone 2
+
+Milestone 2 is implemented and tested on CPU. `two_clocks/baseline.py` provides
+the target-only FIFO baseline. `two_clocks/oracle.py` provides the
+single-request oracle. `two_clocks/greedy.py` implements the lowest-ID tie-break.
+`two_clocks/exact_call.py` provides the shared forward and chunked-prefill
+helpers. `benchmark/replay.py` provides the shared replay driver, and
+`benchmark/metrics.py` provides the metrics. `benchmark/synthetic.py` creates
+synthetic and public-shaped traces. `benchmark/run_practice.py` runs the
+practice experiment. CPU fixtures and tests live in `tests/` and
+`tests/helpers/`.
+
+Milestone 3 is still planned: config, engine telemetry, the KV pool, prefix
+trie, scheduler, guard, engine, and adapter. Milestone 4 validation and T4
+measurement work is also planned. The architecture and interfaces below are
+the design for those future milestones unless they are marked as built.
+
 The report file `report.pdf` is hand-typed by the participant and is not part of
 this document.
 
@@ -580,13 +597,13 @@ General rules:
 
 | File | Milestone | Responsibility |
 | --- | --- | --- |
-| `__init__.py` | M2 | exports `__version__ = "0.1.0"` only |
-| `constants.py` | M2 | constants |
-| `greedy.py` | M2 | tie-break argmax and margin |
-| `exact_call.py` | M2 | the single oracle-shaped forward and cache helpers |
-| `oracle.py` | M2 | single-request oracle |
-| `request.py` | M2 | request validation and `ReqState` |
-| `baseline.py` | M2 | literal reference baseline engine |
+| `__init__.py` | M2 — done | exports `__version__ = "0.1.0"` only |
+| `constants.py` | M2 — done | constants |
+| `greedy.py` | M2 — done | tie-break argmax and margin |
+| `exact_call.py` | M2 — done | the single oracle-shaped forward and cache helpers |
+| `oracle.py` | M2 — done | single-request oracle |
+| `request.py` | M2 — done | request validation and `ReqState` |
+| `baseline.py` | M2 — done | literal reference baseline engine |
 | `config.py` | M3 | `EngineConfig` |
 | `telemetry.py` | M3 | counters and JSONL trace |
 | `kv_pool.py` | M3 | `KVPool`, `SlotBatchCache`, `SlotDecodeLayer` |
@@ -635,7 +652,7 @@ def oracle_generate(model, prompt_ids: Sequence[int], output_tokens: int, *,
 # request.py
 class Phase(enum.Enum): QUEUED = 0; PREFILL = 1; DECODE = 2; DONE = 3
 @dataclass
-class ReqState: ...                          # fields listed in A.1, plus seq: int
+class ReqState: ...                          # fields listed in A.1, including seq: int
 def validate_request(req: Mapping[str, object], vocab_size: int, seen: set[str]) -> None: ...
 
 # baseline.py
@@ -643,6 +660,10 @@ class BaselineEngine:
     def __init__(self, model, device: str, eos_id: int, max_active: int = 8) -> None: ...
     def step(self, arrivals: list[dict], emit: Callable[[str, int], None]) -> None: ...
 def make_baseline(context) -> BaselineEngine: ...
+
+# M2 baseline: `ReqState.seq` records admission order. Each request owns one
+# `DynamicCache` in `prefill_cache` for both prefill chunks and decode.
+# `exact_cache` is reserved for the future optimized engine.
 
 # config.py
 @dataclass(frozen=True)
@@ -763,16 +784,38 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
 
 | File | Milestone | Responsibility and public interface |
 | --- | --- | --- |
-| `benchmark/replay.py` | M2 | Shared driver. `WARMUP_REQUESTS: list[dict]`; `class CallbackViolation(RuntimeError)`; `class ReplayTimeout(RuntimeError)`; `@dataclass TrialRecord(token_ids, scheduled_arrival_ms, commit_ms, peak_allocated_mib, trigger_ms, steps)`; `run_replay(engine, requests, family, *, deadline_s=90.0, clock=time.perf_counter, sleep=time.sleep) -> TrialRecord`; `run_variant(make: Callable[[], Engine], requests, family, *, trials=3, cuda: bool) -> list[TrialRecord]` (warmup once, then 3 fresh trials with the peak-memory procedure). |
-| `benchmark/metrics.py` | M2 | `p95_nearest_rank(values) -> float`; `ttfts_ms(trial) -> dict[str, float]`; `burst_p95_ttft(trial) -> float`; `pressure_p95_worst_gap(trial, steady_ids) -> float`; `pressure_p95_ttft(trial) -> float`; `makespan_ms(trial) -> float`; `exact_fraction(trial, reference) -> float`; `median(values) -> float`. |
-| `benchmark/synthetic.py` | M2 | `make_trace(seed: int, family: Literal["burst","pressure"], vocab_size: int, *, n_requests: int | None = None) -> list[dict]`; random lengths 1 to 768, outputs 1 to 64 (steady 12 to 64), offsets 0 to 5000, repeated, shared and near-match prompts. |
-| `benchmark/load_target.py` | M2 | `@dataclass PracticeContext(target, device, eos_id, max_active=8)`; `load_target(device="cuda") -> PracticeContext` with `Qwen2ForCausalLM.from_pretrained(TARGET_ID, revision=TARGET_REVISION, dtype=torch.float16).to(device).eval()`; `load_tiny(seed=0) -> PracticeContext` for CPU smoke. |
-| `benchmark/run_practice.py` | M2 (M3 wires real variants) | CLI: `--out PATH` (required), `--inputs public-inputs.json` (made with `benchmark.prepare_inputs.prepare` if missing), `--trials 3`, `--variants baseline,optimized,ablation`, `--workloads burst,pressure`, `--smoke-cpu`, `--telemetry-dir results/telemetry`. Refuses a GPU whose name lacks "T4" unless `--smoke-cpu`. Checks every optimized and ablation token against the baseline and the oracle; prints a summary; writes the JSON; exits 1 if any token differs. |
+| `benchmark/replay.py` | M2 — done | Shared replay driver, `TrialRecord`, `run_replay`, and `run_variant`; exact signatures and field order are recorded below. |
+| `benchmark/metrics.py` | M2 — done | Nearest-rank p95, TTFT, worst-gap, makespan, exact-fraction, and median metrics. |
+| `benchmark/synthetic.py` | M2 — done | `make_trace(...)` for synthetic traces and `make_public_shaped(vocab_size)` for public-shaped traces. |
+| `benchmark/load_target.py` | M2 — done | `PracticeContext`, pinned target loader, and `load_tiny(seed=0, device="cpu")`. The tiny shape is vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64. |
+| `benchmark/run_practice.py` | M2 — done (optimized/ablation pending M3) | Practice CLI and schema output. M2 routes baseline, optimized, and ablation labels through the baseline factory. |
 | `benchmark/validate_results.py` | M4 | `validate(doc: dict, inputs: dict, *, require_t4: bool) -> list[str]`; `summarize(doc: dict, inputs: dict) -> str`; CLI: `PATH [--inputs public-inputs.json] [--require-t4] [--summary]`; exit 1 on any error. |
 | `benchmark/calibrate_margin.py` | M3 | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--smoke-cpu`. Procedure B.5. |
 | `benchmark/probe_row_invariance.py` | M3 | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
 | `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 | CLI: `--variant optimized`, `--config benchmark/mini_trace.json`, `--out results/mini_trace.json`, `--smoke-cpu`. Runs the burst part and the pressure part once each after warmup, checks exactness with the oracle, prints a per-request table (rid, scheduled ms, first commit ms, TTFT, max gap, exact) and the counters. |
 | `benchmark/t4_experiment.py` | M4 | CLI: `--all`, `--skip-calibration`, `--out-dir results`. Runs B.5 calibration (optional), `run_practice`, `validate_results --require-t4 --summary`, extra ablations, paranoid run, telemetry export. |
+
+#### Driver and metric definitions as built
+
+`TrialRecord` declares and serializes fields in this order: `peak_allocated_mib`,
+`token_ids`, `scheduled_arrival_ms`, `commit_ms`, `trigger_ms`, `steps`. Its
+custom constructor accepts `token_ids`, `scheduled_arrival_ms`, `commit_ms`,
+`peak_allocated_mib=0.0`, `trigger_ms=None`, and `steps=0`, in that order; all
+fields also accept keywords. `run_replay(engine, requests, family, *,
+deadline_s=REPLAY_DEADLINE_S, clock=time.perf_counter, sleep=time.sleep)` has no
+`poll_ms` parameter. `run_variant(make, requests, family, *, trials=3, cuda)` warms once and runs fresh trials. `ReqState.seq` records admission order. The baseline owns
+one `DynamicCache` per request in `prefill_cache` and uses it for prefill and
+decode.
+
+The driver removes `steady` before calling `step`. It sorts due requests by
+`(release, fixture_index)`. `trigger_ms` is the recorded timestamp of the
+earliest steady request's fourth commit. A delayed Pressure request releases at
+`trigger_ms + offset`. Nearest-rank p95 sorts values and selects the one-based
+rank `ceil(0.95 * n)`. Burst p95 uses all request TTFT values. Pressure p95
+uses the four steady streams' maximum consecutive commit gaps. Makespan is the
+last commit timestamp minus the earliest scheduled arrival. `exact_fraction`
+is the fraction of reference IDs whose full committed token lists equal their
+full reference token lists.
 
 `benchmark/mini_trace.json` default (public-derived; edit when judges publish the exact trace):
 
@@ -802,8 +845,8 @@ Peak memory per trial (CUDA): `make engine` → `torch.cuda.synchronize()` → `
 
 | File | Milestone | Content |
 | --- | --- | --- |
-| `requirements.txt` | M2 | one comment line: `# No extra packages. The judge environment (benchmark/requirements-t4.txt) is sufficient.` |
-| `requirements-dev-cpu.txt` | M2 | `--extra-index-url https://download.pytorch.org/whl/cpu`, `torch==2.12.0`, `transformers==5.15.1`, `pytest==8.*` (pin the exact version found at build time) |
+| `requirements.txt` | M2 — done | one comment line: `# No extra packages. The judge environment (benchmark/requirements-t4.txt) is sufficient.` |
+| `requirements-dev-cpu.txt` | M2 — done | `--extra-index-url https://download.pytorch.org/whl/cpu`, `torch==2.12.0`, `transformers==5.15.1`, `pytest==8.*` (pin the exact version found at build time) |
 | `pyproject.toml` | M1 | pytest config only (M1 task 5) |
 | `submission.py` | M3 | thin adapter (F.1) |
 | `README.md` | M4 | "Reproduce" section (M4 task 4) |
@@ -812,20 +855,20 @@ Peak memory per trial (CUDA): `make engine` → `torch.cuda.synchronize()` → `
 
 Helpers:
 
-- `tests/helpers/tiny_qwen.py`: `make_tiny_qwen(seed=0, vocab=256, hidden=64, layers=2, heads=4, kv_heads=2) -> Qwen2ForCausalLM` (real HF model, random weights, CPU, fp32, SDPA).
-- `tests/helpers/scripted_lm.py`: `ScriptedCausalLM(config, rule, batch_delta=0.0, drift=0.0)`. It writes KV that encodes token ids through `cache.update`, reads the prefix back from KV, and returns logits from a deterministic rule. It adds `batch_delta` to logits when the batch has more than one row, and adds `drift` to KV written by batched calls. Tests use it to force tier 1, tier 2 and tier 3 paths, ties and EOS.
+- `tests/helpers/tiny_qwen.py`: `make_tiny_qwen(seed=0, vocab=256, hidden=64, layers=2, heads=4, kv_heads=2, intermediate=None) -> Qwen2ForCausalLM` (real HF model, random weights, CPU, fp32, SDPA). `benchmark/load_target.py:load_tiny` uses vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64.
+- `tests/helpers/scripted_lm.py`: `ScriptedCausalLM(config, rule, batch_delta=0.0, drift=0.0)`, where `rule(prefix_ids) -> [batch, vocab]` logits and `prefix_ids` is reconstructed from KV. It writes token ids into KV through `cache.update`, adds `batch_delta` to logits for batches larger than one, and adds `drift` to KV written by batched calls. M2 uses it for canary, tie-break, and EOS tests; tier-guard tests are planned for M3.
 - `tests/conftest.py`: fixtures for both models; `cuda` marker skip when `torch.cuda.is_available()` is false or the GPU is not a T4.
 
 | Test file | Milestone | What it proves |
 | --- | --- | --- |
 | `test_repo_layout.py` | M1 | doc files exist; `make_engine` exists; no agent commit touched `report.pdf` |
-| `test_greedy.py` | M2 | lowest id wins ties; margin 0 on a tie; NaN gives margin `-inf`; FP16 inputs work |
-| `test_canary.py` | M2 (M3 extends) | `greedy_from_rows` gives `[5, 2, 0, 7]`; baseline, optimized and ablation emit `[5, 2, 0, 7]` with `eos_id = 0` through a scripted model that returns the canary rows |
-| `test_oracle.py` | M2 | `chunk_bounds` for 1, 127, 128, 129, 256, 300, 768; oracle output is deterministic; first token comes from the final chunk |
-| `test_baseline.py` | M2 | FIFO admission with 12 queued; decode in admission order then one chunk for the oldest prefill; outputs equal oracle; EOS does not stop; `output_tokens = 1` |
-| `test_replay_driver.py` | M2 | ordering and fixture-index ties; `steady` removed; trigger at the first steady 4th commit; delayed release = trigger + offset (fractional); idle wait; stop rule; deadline; every callback violation |
-| `test_metrics.py` | M2 | nearest rank: n=12 gives 12th, n=4 gives 4th, n=20 gives 19th; makespan; worst gap |
-| `test_results_schema.py` | M2 (M4 extends) | smoke output passes the validator; each mutated field fails with a message |
+| `test_greedy.py` | M2 — done | lowest id wins ties; margin 0 on a tie; NaN gives margin `-inf`; FP16 inputs work |
+| `test_canary.py` | M2 — done | `greedy_from_rows` gives `[5, 2, 0, 7]`; `canary_model()` uses `canary_rule()` to script logits, and the baseline emits `[5, 2, 0, 7]` with `eos_id = 0` |
+| `test_oracle.py` | M2 — done | `chunk_bounds` for 1, 127, 128, 129, 256, 300, 768; oracle output is deterministic; first token comes from the final chunk |
+| `test_baseline.py` | M2 — done | FIFO admission with 12 queued; decode in admission order then one chunk for the oldest prefill; outputs equal oracle; EOS does not stop; `output_tokens = 1` |
+| `test_replay_driver.py` | M2 — done | ordering and fixture-index ties; `steady` removed; trigger at the first steady 4th commit; delayed release = trigger + offset (fractional); idle wait; stop rule; deadline; every callback violation |
+| `test_metrics.py` | M2 — done | nearest rank: n=12 gives 12th, n=4 gives 4th, n=20 gives 19th; makespan; worst gap |
+| `test_results_schema.py` | M2 — done (M4 extends) | smoke output passes the validator; each mutated field fails with a message |
 | `test_config.py` | M3 | variants differ only in `batched_decode`; `TWO_CLOCKS_ABLATE` ignored for optimized |
 | `test_telemetry.py` | M3 | counters move as specified; snapshot is JSON-safe; trace written only at the end |
 | `test_kv_pool.py` | M3 | slot batch logits equal per-row B=1 logits (TinyQwen, tolerance 1e-5; ScriptedCausalLM bitwise); idle rows and stale columns do not change live rows; no NaN |
@@ -916,6 +959,25 @@ python benchmark/run_practice.py --out results/practice.json
 The command prepares `public-inputs.json` when it is missing, refuses a non-T4 GPU, runs all 3 variants × 2 workloads × 3 trials, checks exactness and writes the file. Expected run time on a T4: about 5 to 8 minutes after model load.
 
 ---
+
+## Milestone 2 verification
+
+- `/var/tmp/venv/bin/python -m pytest -q` → `122 passed`, zero warnings.
+- `/var/tmp/venv/bin/python benchmark/run_practice.py --smoke-cpu --out /var/tmp/practice-smoke.json` → schema-exact output and `exact=1.000` on all six workload/variant rows; about 8 seconds.
+- These are CPU-only results. No T4 measurement exists yet.
+- One real defect was found and fixed: the driver's double clock read made
+  `trigger_ms` later than the fourth commit. `tests/test_replay_driver.py`
+  asserts that the trigger equals the earliest fourth-commit timestamp, and
+  the envelope tests check delayed releases from that timestamp.
+
+### Known gaps entering M3
+
+- `optimized` and `ablation` still run the baseline.
+- `run_variant`'s CUDA peak-memory path and `tests/test_cuda_gated.py` are
+  unverified on a T4.
+- `benchmark/validate_results.py` is planned for M4.
+- `results/practice.json` must come from a Colab T4 run.
+- O2 remains open: `logits_to_keep` 0 versus 1.
 
 ## H. Risk register
 
