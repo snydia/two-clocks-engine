@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["error"]
+markers = [
+    "cuda: needs a CUDA T4 device",
+    "slow: long CPU test",
+]
