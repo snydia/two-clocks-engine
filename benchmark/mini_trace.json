@@ -1,0 +1,13 @@
+{
+  "burst": {
+    "source": "public-burst",
+    "request_ids": ["b0", "b4", "b8", "b11"],
+    "keep_public_arrival_and_output": true
+  },
+  "pressure": {
+    "source": "public-pressure",
+    "request_ids": ["s0", "s1", "s2", "s3", "p0", "p1"],
+    "steady_ids": ["s0", "s1", "s2", "s3"],
+    "keep_public_arrival_and_output": true
+  }
+}

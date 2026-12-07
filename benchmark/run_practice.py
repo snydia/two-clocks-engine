@@ -118,6 +118,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--variants", default="baseline,optimized,ablation")
     parser.add_argument("--workloads", default="burst,pressure")
+    parser.add_argument(
+        "--oracle-out",
+        type=Path,
+        default=None,
+        help="write {workload: {request_id: token_ids}} for the oracle",
+    )
     parser.add_argument("--smoke-cpu", action="store_true")
     parser.add_argument("--telemetry-dir", default="results/telemetry")
     args = parser.parse_args(argv)
@@ -191,6 +197,13 @@ def main(argv: list[str] | None = None) -> int:
                 trials=args.trials,
                 cuda=not args.smoke_cpu,
             )
+
+    if args.oracle_out is not None:
+        args.oracle_out.parent.mkdir(parents=True, exist_ok=True)
+        args.oracle_out.write_text(
+            json.dumps(references, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"wrote oracle {args.oracle_out}")
 
     failed = False
     for workload in workloads:

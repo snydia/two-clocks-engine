@@ -114,6 +114,11 @@ M3 exit check: `pytest -q` exits 0. T4 gate results are "not verified" until the
 
 ## Milestone 4: T4 runner, validator, mini-trace, README, audit
 
+Status: implementation complete; participant T4 run and final audit outstanding.
+The full CPU suite is `426 passed, 5 skipped`, zero warnings, about 383 s.
+Probe, calibration, T4 practice results, T4 live check and the under-5-minute
+live-check runtime are not verified until run on a real Colab T4.
+
 1. **[parallel] Schema validator.** Create `benchmark/validate_results.py`.
    - Acceptance: it accepts a valid file, rejects each field error with a clear message, and prints the metrics table with `--summary`.
    - Verify: `pytest -q tests/test_results_schema.py && python benchmark/validate_results.py /var/tmp/practice-smoke.json --summary`.

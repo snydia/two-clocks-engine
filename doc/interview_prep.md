@@ -2,8 +2,8 @@
 
 Use the seven beats in order. Each beat takes about 40 seconds, for 4:40 total;
 leave 20 seconds for a final question. Milestone 3 is implemented and verified
-on CPU. T4 calibration and performance gates are not verified. Do not present
-the TinyQwen smoke as a T4 latency result.
+on CPU, and the M4 tools are implemented. T4 calibration and performance gates
+are not verified. Do not present the TinyQwen smoke as a T4 latency result.
 
 ## Beat 1 — Problem and the two clocks (0:00–0:40) — Show today
 
@@ -179,6 +179,47 @@ margin table is not calibrated for the judged T4.
 - **Consequence:** No mid-replay idle flush and no trace write in the timed loop.
 - **Proof:** `two_clocks/telemetry.py`, `flush_trace`; `steps_total`, buffered trace records, and `tests/test_telemetry.py`.
 
+### ADR 12 — One end-to-end Colab runner
+
+- **Context:** The T4 procedure has environment, input, probe, calibration, practice, validation, ablation and live-check steps whose order matters.
+- **Decision:** Use `benchmark/run_colab_all.py` (alias `benchmark/t4_experiment.py`) as one Python pipeline with named steps, fail-fast errors and a `--dry-run` preview.
+- **Alternatives rejected:** Manually run notebook cells/commands, which are easy to skip or reorder; use a shell script, which duplicates Python path, argument and result-summary logic.
+- **Consequence:** `python -m benchmark.run_colab_all --all` follows one inspectable order; `--dry-run` previews it without touching CUDA or the network.
+- **Proof:** `benchmark/run_colab_all.py`, `build_steps` and `run_steps`; the 11 named pipeline steps and each step's exit status identify the performed or failed work. T4 execution remains unverified.
+
+### ADR 13 — Independently validate JSON results
+
+- **Context:** A runner's own printout is not independent evidence that the serialized output is complete, exact or within the evaluation guards.
+- **Decision:** `benchmark/validate_results.py` re-derives schema, metrics, parity and guard status from JSON, including optional parity against a separate `--oracle` file; use explicit Python checks rather than a schema-library dependency.
+- **Alternatives rejected:** Trust `run_practice.py`'s printed summary, which couples checker and producer; add a schema library, which adds a dependency and still does not implement baseline/oracle parity, replay deadline or 125% latency guards.
+- **Consequence:** The validator is a separate post-run gate, and its summary is computed from stored trials. The CPU smoke reports no score and no guard verdict; it remains useful for schema and exactness checks.
+- **Proof:** `benchmark/validate_results.py`; `exact_fraction`, 90 s deadline, 125% makespan/TTFT guards, and `--require-t4` environment checks. A real T4 JSON has not yet been validated.
+
+# 5-minute live technical check walkthrough
+
+This is a screen-share script, not a result claim. Run it with the judges from
+the repository root and a ready Colab T4 runtime. The T4 runtime and the
+under-5-minute completion gate have not yet been verified. If CUDA/T4 is
+unavailable, use the CPU-only fallback and explicitly label its evidence as a
+TinyQwen smoke rather than a T4 measurement.
+
+| Time | Participant action and words | What judges should see |
+| --- | --- | --- |
+| 0:00–0:20 | Start `python benchmark/live_check.py --out results/mini_trace.json`. If no T4 is available, instead run `python benchmark/live_check.py --smoke-cpu --out /var/tmp/mini_trace_cpu.json` and state that it is not T4 evidence. | The fixed mini-trace command; the fallback runs synthetic TinyQwen inputs and does not use CUDA/tokenizer/network. |
+| 0:20–1:50 | When the run prints, show the burst and pressure per-request table. Point to `scheduled_ms`, `first_commit`, `ttft_ms`, `max_gap_ms`, token count and `exact`. | One row per request, with `exact: yes` for every selected request. Do not call the mini-trace a hidden-suite latency score. |
+| 1:50–2:35 | Show the commit timeline for each request and identify the first fourth-token commit of a steady stream as the Pressure trigger; point out the long prompts scheduled at trigger + 0 ms. | Timestamped commits and release behavior in the trace; `benchmark/replay.py` defines the trigger rule. |
+| 2:35–3:35 | Open `two_clocks/engine.py` at the batched decode path. Explain that active rows share one width-8 decode forward, then safe rows commit before guarded rows. | Open `results/mini_trace.json`'s `counters` object for `decode_batch_rows_hist` and `prefill_chunk_tokens_hist` (the terminal telemetry list is a subset); `decode_forwards_per_step` records forward count. |
+| 3:35–4:35 | Open `two_clocks/guard.py` at `Guard.resolve`, then `two_clocks/margin_table.json`. Explain the `m1 >= eps1(d)` decision, the tier-2 fallback and tier-3 rebuild; state whether the checked-in table is calibrated. | `fallback_rate` and `guard_tier3_total` quantify guarded work/rebuilds; `prefix_saved_tokens` (or `prefix_full_hits`) can show the repeated-prompt cache effect. The current T4 calibration is not verified. |
+| 4:35–5:00 | Close on the final exactness line and say what the evidence establishes: selected requests match the independent oracle; measured latency only applies to this trace and runtime. | `all requests exact: yes`, saved `exact: true`, and wall time. On CPU fallback, explicitly say the score is not reported and T4 gates remain unverified. |
+
+The two code decisions to walk through are batched decode in
+`two_clocks/engine.py` and margin-based fallback in `two_clocks/guard.py` with
+the table in `two_clocks/margin_table.json`. The counters for the first are
+`decode_batch_rows_hist` and `decode_forwards_per_step`; for the second they
+are `fallback_rate` and `guard_tier3_total`. `prefix_saved_tokens`/
+`prefix_full_hits` and `prefill_chunk_tokens_hist` are useful additional
+evidence if a judge asks about prefix reuse or prefill scheduling.
+
 # Likely judge questions
 
 ### 1. Why is a batched forward not bit-exact?
@@ -276,9 +317,9 @@ are not verified.
 ### 14. Why aren't the five CUDA tests a passing result?
 
 They were skipped because this machine has no GPU; a skip is not GPU evidence.
-Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the local result
-was `230 passed, 5 skipped`, so T4 row invariance and T4 gates remain
-unverified.
+Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the M3 local result
+was `230 passed, 5 skipped` and the current M4 full suite is `426 passed,
+5 skipped`, so T4 row invariance and T4 gates remain unverified.
 
 ### 15. What is measured for prefix reuse and exactness overall?
 
@@ -287,6 +328,46 @@ hits; the run emitted 288 oracle-matching tokens. Open
 `two_clocks/telemetry.py` and `tests/test_engine_exactness_cpu.py`; quote
 `prefix_hit_chunks`, `prefix_saved_tokens`, `prefix_full_hits`, and CPU
 `exact = 1.000`.
+
+### 16. Why does the validator skip latency guards for CPU smoke?
+
+CPU TinyQwen does not model T4 GPU timing, so a CPU ratio is not evidence for
+the T4 125% latency guards. Schema, deadline and exact-token checks still run;
+the summary marks guards not applicable and prints no score. Open
+`benchmark/validate_results.py`; look for guard `n/a (CPU smoke)` and the
+`environment.gpu == "cpu"` branch.
+
+### 17. How do you prove the ablation changes one mechanism?
+
+The judged `ablation` changes only `batched_decode`; it keeps the workload,
+prefill policy and prefix cache fixed. Open `two_clocks/config.py` and
+`two_clocks/engine.py`; compare `decode_forwards_per_step` and
+`decode_batch_rows_hist` between optimized and ablation, while checking both
+`exact_fraction` values.
+
+### 18. How does the runner prove oracle parity?
+
+`run_practice.py --oracle-out` writes oracle-generated token IDs separately,
+then the runner passes that file to the independent validator, which compares
+full emitted sequences with both the baseline and oracle. Open
+`benchmark/run_colab_all.py` and `benchmark/validate_results.py`; the metric is
+`exact_fraction = 1.000` with no first-token mismatch.
+
+### 19. What happens if a T4 run fails a guard?
+
+The validator prints a specific 125% makespan or Pressure p95-TTFT error and
+returns non-zero; `run_colab_all.py` stops at that named validation step rather
+than continuing to extra ablations/summary. Open both files; show the
+`optimized.guard` result and the reported baseline-to-optimized metric ratio.
+
+### 20. Why is the live-check trace valid evidence of correctness?
+
+It executes a fresh engine for each selected part and computes expected tokens
+independently with the single-request oracle; every full output list is
+compared, and an inexact request makes the command fail. Open
+`benchmark/live_check.py`; cite the per-request `exact: yes` rows and the final
+`all requests exact: yes` metric. It is mini-trace correctness evidence, not a
+private-suite or latency-score substitute.
 
 # Questions to ask yourself
 
