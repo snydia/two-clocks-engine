@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from transformers import Qwen2ForCausalLM
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from two_clocks.engine import make_engine as _make_engine  # noqa: E402
 
 
 class Request(TypedDict):
@@ -26,4 +32,6 @@ class Context(Protocol):
 
 def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> Engine:
     """Use context.target, context.device, context.eos_id and context.max_active."""
-    raise NotImplementedError("Implement the optimized and ablation variants.")
+    if variant not in ("optimized", "ablation"):
+        raise ValueError(f"unknown variant {variant!r}")
+    return _make_engine(context, variant)

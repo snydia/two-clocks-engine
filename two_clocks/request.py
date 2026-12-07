@@ -47,6 +47,13 @@ class ReqState:
     exact_mode: bool = False
     exact_cache: Any = None
     seq: int = 0
+    # The batched candidate token and its logits row, handed to the guard by
+    # the engine.  Both stay ``None`` until a batched decode row needs a
+    # fallback; the guard reads them instead of recomputing the candidate.
+    pending_token: int | None = None
+    pending_logits: Any = None
+    # Trie nodes this request pinned during prefill (DESIGN C.3 eviction).
+    pinned: list[Any] = field(default_factory=list)
 
 
 def _is_plain_int(value: object) -> bool:

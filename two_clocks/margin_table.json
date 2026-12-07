@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "calibrated": false,
+  "source": "initial-conservative",
+  "eps_floor": 0.03125,
+  "safety_factor": 2.0,
+  "buckets": [[0, 0], [1, 8], [9, 16], [17, 32], [33, 64]],
+  "eps1": {"0": 1.0, "1-8": 1.0, "9-16": 1.0, "17-32": 1.0, "33-64": 1.0},
+  "eps2": {"0": 0.0, "1-8": 1.0, "9-16": 1.0, "17-32": 1.0, "33-64": 1.0},
+  "delta1_max": {},
+  "delta2_max": {},
+  "n_positions": 0,
+  "gpu": null,
+  "torch": null,
+  "transformers": null
+}
