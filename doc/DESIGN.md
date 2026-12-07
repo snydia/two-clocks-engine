@@ -43,8 +43,9 @@ practice experiment. CPU fixtures and tests live in `tests/` and
 `tests/helpers/`.
 
 Milestone 3 is implemented. The module map and measured CPU verification are
-recorded in F and the Milestone 3 verification record below. Milestone 4
-validation and T4 measurement remain future work; design targets and T4
+recorded in F and the Milestone 3 verification record below. Milestone 4's
+runner, validator and live-check tools are implemented; participant-run T4
+validation and measurement remain outstanding. Design targets and T4
 predictions below are not measurements.
 
 The report file `report.pdf` is hand-typed by the participant and is not part of
@@ -60,6 +61,64 @@ batched decode KV; `ReqState` owns its prefill cache until prefill finishes;
 temporary `DynamicCache` objects, and sticky exact requests own `exact_cache`.
 `submission.py` is a thin adapter, and `benchmark/run_practice.py` routes
 optimized and ablation to `make_engine`.
+
+### As built: Milestone 4
+
+The M4 user-facing tools are implemented:
+
+- `benchmark/validate_results.py` independently checks the practice JSON and
+  can print the metrics summary. It enforces the exact schema (including three
+  trials per variant), plain integer token IDs and finite/nondecreasing
+  timestamps; exactness against the baseline and, when `--oracle` is supplied,
+  the separately written oracle; the 90 s replay deadline; and the 125% guards
+  (Burst makespan; Pressure makespan and p95 TTFT). `--require-t4` additionally
+  enforces the pinned T4/PyTorch/Transformers/target environment. With
+  `environment.gpu == "cpu"`, the smoke document still has to pass schema,
+  deadline and exactness checks, but latency guards are intentionally skipped,
+  guard status is printed as not applicable, and no score is reported: this is
+  a CPU correctness/schema smoke, not a T4 measurement.
+- `benchmark/live_check.py` runs the public-derived burst and pressure parts
+  once each, after warmup, checks every output against the oracle, and prints
+  per-request timestamps/metrics, the commit timeline and telemetry. The
+  compatibility alias is `benchmark/mini_trace.py`.
+- `benchmark/run_colab_all.py` is the ordered Colab runner; its compatibility
+  alias is `benchmark/t4_experiment.py`. The default pipeline has these 11
+  ordered steps: (1) check CUDA, T4 name and pinned package versions; (2)
+  prepare public tokenized inputs; (3) probe row invariance; (4) calibrate the
+  margin table; (5) run the three-variant practice experiment while exporting
+  oracle tokens; (6) independently validate the result against inputs and
+  oracle; (7) run the `prefix_cache` extra ablation; (8) run the
+  `prefill_policy` extra ablation; (9) run the optimized live mini-trace;
+  (10) aggregate extra ablations; (11) print the Markdown metrics/score
+  summary. Probe and calibration can be explicitly skipped; optional setup is
+  prepended with `--install`. `--dry-run` only previews the ordered actions.
+
+The file interfaces are in F.2. The command sequence shown to participants in
+the README is `python -m benchmark.run_colab_all --all` for the full pipeline,
+`python benchmark/run_practice.py --out results/practice.json` for a measured
+practice run on its own, and
+`python benchmark/validate_results.py results/practice.json --require-t4 --summary`
+for standalone strict validation. `run_practice.py --oracle-out PATH` writes
+the independently generated reference token mapping used by the runner's
+validator. The engine retains ownership of its per-replay pool, request state,
+and prefix trie; the validator and pipeline do not own or reuse engine caches.
+Correctness evidence is independent of timings: full token lists are compared
+to the baseline and oracle, while the live check recomputes expected tokens
+using the oracle for each selected request. The live-check telemetry snapshot
+includes `fallback_rate`, `guard_tier3_total`, `prefix_saved_tokens`,
+`prefix_hit_chunks`, `decode_batch_rows_hist`, and
+`prefill_chunk_tokens_hist`.
+
+M4 trade-offs: the end-to-end Python runner is chosen over manual notebook
+steps or a shell-script orchestrator, because it names/stops at the failing
+step and keeps the sequence inspectable in `--dry-run`; a manual sequence is
+easy to reorder, while shell orchestration would duplicate Python argument,
+path and summary logic. The validator re-derives metrics and checks from JSON
+instead of trusting runner output, and uses explicit Python checks rather than
+a schema-library dependency: trusting the runner couples producer and checker,
+while a schema library would add a dependency and still would not implement
+baseline/oracle parity, deadline and scoring guards. These alternatives are
+also recorded as ADRs in `doc/interview_prep.md`.
 
 Implementation details that differ from a simple per-row guard walkthrough:
 
@@ -517,7 +576,7 @@ Recommendation: exclude both options from the judged optimized path.
 | Fit with batched decode | breaks the fixed-shape batch; rows need different `k` | same |
 | Expected gain | negative in the launch-bound regime | positive only for repetitive output |
 
-Decision rule for prompt-lookup (evaluate only after M4, only if a public Burst ratio is below 2.3x): adopt only if Burst p95 TTFT improves by at least 15%, exactness loss is zero in paranoid mode, and the Pressure worst gap gets no more than 5% worse. The deciding measurement is the 3-trial median from `t4_experiment.py` with the extra variant.
+Decision rule for prompt-lookup (evaluate only after M4, only if a public Burst ratio is below 2.3x): adopt only if Burst p95 TTFT improves by at least 15%, exactness loss is zero in paranoid mode, and the Pressure worst gap gets no more than 5% worse. The deciding measurement would be the 3-trial median from a dedicated ablation run; the as-built `t4_experiment.py` aliases `run_colab_all.py` and has no extra variant flag.
 
 ---
 
@@ -856,12 +915,12 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
 | `benchmark/metrics.py` | M2 — done | Nearest-rank p95, TTFT, worst-gap, makespan, exact-fraction, and median metrics. |
 | `benchmark/synthetic.py` | M2 — done | `make_trace(...)` for synthetic traces and `make_public_shaped(vocab_size)` for public-shaped traces. |
 | `benchmark/load_target.py` | M2 — done | `PracticeContext`, pinned target loader, and `load_tiny(seed=0, device="cpu")`. The tiny shape is vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64. |
-| `benchmark/run_practice.py` | M2/M3 — done | Practice CLI and schema output. Baseline uses the reference factory; optimized and ablation use `two_clocks.engine.make_engine`. |
-| `benchmark/validate_results.py` | M4 | `validate(doc: dict, inputs: dict, *, require_t4: bool) -> list[str]`; `summarize(doc: dict, inputs: dict) -> str`; CLI: `PATH [--inputs public-inputs.json] [--require-t4] [--summary]`; exit 1 on any error. |
+| `benchmark/run_practice.py` | M2/M3 — done; M4 oracle export implemented, T4 run outstanding | CLI: `--out PATH [--inputs PATH] [--trials N] [--variants LIST] [--workloads LIST] [--oracle-out PATH] [--smoke-cpu] [--telemetry-dir PATH]`; `--oracle-out` writes `{workload: {request_id: token_ids}}`. Baseline uses the reference factory; optimized and ablation use `two_clocks.engine.make_engine`. |
+| `benchmark/validate_results.py` | M4 — implemented, T4 run outstanding | `validate(doc, inputs=None, *, require_t4=False, oracle=None) -> list[str]`; `summarize(doc, inputs=None) -> str`; CLI: `PATH [--inputs PATH] [--oracle PATH] [--require-t4] [--summary]`; exit 1 on validation errors. Checks exact schema, baseline/oracle parity, 90 s deadline and 125% guards; CPU smoke skips guard enforcement and score reporting. |
 | `benchmark/calibrate_margin.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--smoke-cpu`. Procedure B.5. |
 | `benchmark/probe_row_invariance.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
-| `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 | CLI: `--variant optimized`, `--config benchmark/mini_trace.json`, `--out results/mini_trace.json`, `--smoke-cpu`. Runs the burst part and the pressure part once each after warmup, checks exactness with the oracle, prints a per-request table (rid, scheduled ms, first commit ms, TTFT, max gap, exact) and the counters. |
-| `benchmark/t4_experiment.py` | M4 | CLI: `--all`, `--skip-calibration`, `--out-dir results`. Runs B.5 calibration (optional), `run_practice`, `validate_results --require-t4 --summary`, extra ablations, paranoid run, telemetry export. |
+| `benchmark/live_check.py` / `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 — implemented, T4 run outstanding | `live_check.py` CLI: `--variant optimized|ablation`, `--config PATH`, `--out PATH`, `--smoke-cpu`, `--inputs PATH`; `mini_trace.py` is its alias. Runs both parts after warmup, checks exactness against the oracle, and prints per-request timing rows, commit timeline and counters. |
+| `benchmark/run_colab_all.py` / `benchmark/t4_experiment.py` | M4 — implemented, T4 run outstanding | `run_colab_all.py` CLI: `--all [--out-dir results] [--trials 3] [--skip-calibration] [--skip-probe] [--install] [--dry-run]`; `t4_experiment.py` is its alias. Runs the 11-step pipeline described in the M4 as-built section. |
 
 #### Driver and metric definitions as built
 
@@ -917,7 +976,7 @@ Peak memory per trial (CUDA): `make engine` → `torch.cuda.synchronize()` → `
 | `requirements-dev-cpu.txt` | M2 — done | `--extra-index-url https://download.pytorch.org/whl/cpu`, `torch==2.12.0`, `transformers==5.15.1`, `pytest==8.*` (pin the exact version found at build time) |
 | `pyproject.toml` | M1 | pytest config only (M1 task 5) |
 | `submission.py` | M3 | thin adapter (F.1) |
-| `README.md` | M4 | "Reproduce" section (M4 task 4) |
+| `README.md` | M4 — implemented, T4 run outstanding | Full-run, standalone practice and validator commands; live-check entry point. |
 
 ### F.4 Tests
 
@@ -1022,13 +1081,21 @@ Report metrics table template (filled by `validate_results.py --summary`; median
 | pressure | optimized | 1.000 | measured | n/a | measured | measured (expected 48 to 68) | measured | expected 2.7 to 3.4x | p95 TTFT and makespan ≤ 125% |
 | pressure | ablation | 1.000 | measured | n/a | measured | measured | measured | measured | p95 TTFT and makespan ≤ 125% |
 
-README single reproduction command:
+README reproduction commands:
 
 ```bash
+python -m benchmark.run_colab_all --all
 python benchmark/run_practice.py --out results/practice.json
+python benchmark/validate_results.py results/practice.json --require-t4 --summary
 ```
 
-The command prepares `public-inputs.json` when it is missing, refuses a non-T4 GPU, runs all 3 variants × 2 workloads × 3 trials, checks exactness and writes the file. Expected run time on a T4: about 5 to 8 minutes after model load.
+The first command runs the complete ordered Colab pipeline. The second is the
+measured practice run by itself: it prepares inputs when missing, refuses a
+non-T4 GPU, runs all 3 variants × 2 workloads × 3 trials, checks exactness and
+writes the practice JSON. The third runs strict validation independently.
+Expected run time on a T4 for the measured practice run: about 5 to 8 minutes
+after model load; this remains a design estimate until a participant measures
+it on a T4.
 
 ---
 
@@ -1063,8 +1130,21 @@ The command prepares `public-inputs.json` when it is missing, refuses a non-T4 G
   uncalibrated. The CPU smoke uses TinyQwen without tokenizer or network.
 - The earlier replay-driver fix remains covered: `trigger_ms` equals the
   earliest fourth-commit timestamp, with delayed releases based on that time.
-- `benchmark/validate_results.py` and the T4 experiment remain M4 work; the
-  official T4 `results/practice.json` is not yet measured.
+
+## Milestone 4 verification
+
+- Full CPU suite: `426 passed, 5 skipped`, zero warnings, about 383 s. The
+  skipped tests are CUDA-gated; this is not a T4 run.
+- M4 implementation is present in the validator, live check and end-to-end
+  runner. The independent oracle export is available as
+  `benchmark/run_practice.py --oracle-out PATH`; the README documents both the
+  full pipeline and standalone measurement/validation commands.
+- Every T4-only gate is **not verified** until the participant runs it:
+  `probe_row_invariance.py` on a real T4; margin calibration and its written
+  table on a T4; a T4 `results/practice.json`; `live_check.py` on a real T4;
+  and the live check's under-5-minute runtime. The T4 CUDA suite, exact T4
+  parity, calibrated guard safety, 125% latency guards and actual score are
+  likewise not verified. No T4 measurements are claimed here.
 
 ## H. Risk register
 

@@ -1,0 +1,2 @@
+# Raw outputs from the Colab T4 runs land here.
+# results/practice.json is produced by benchmark/run_practice.py or benchmark/run_colab_all.py.
