@@ -31,7 +31,8 @@ class EngineConfig:
     k_idle: int = 2
     idle_quantum_ms: float = 120.0
     aging_ms_per_chunk: float = 300.0
-    tier3_sticky_after: int = 2
+    tier3_sticky_after: int = 3
+    compact_decode: bool = True
     prefix_budget_bytes: int = 1 << 30
     paranoid: bool = False
     trace_path: str | None = None

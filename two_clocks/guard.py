@@ -90,7 +90,7 @@ class Guard:
         table: MarginTable,
         telemetry: Telemetry,
         paranoid: bool,
-        sticky_after: int = 2,
+        sticky_after: int = 3,
     ) -> None:
         self.model = model
         self.pool = pool
@@ -165,22 +165,24 @@ class Guard:
         if int(candidate) != int(exact_token) and m1 >= self.table.eps_tier1(d):
             self.telemetry.flips_outside_band += 1
 
-    # -- entry point --------------------------------------------------------
+    # -- entry points -------------------------------------------------------
 
-    def resolve(self, req, m1: float) -> tuple[int, int]:
-        """Return ``(token, tier)`` for one guarded decode row."""
+    def resolve_tier2(self, req, m1: float) -> tuple[int, bool]:
+        """Resolve one guarded row through tier 2.
+
+        Returns ``(token, accepted)``.  ``accepted`` is true when ``d == 0``
+        (the call is oracle-shaped) or ``m2 >= eps2(d)``; a fallback is counted
+        only then.  A rejected result leaves the request for
+        :meth:`resolve_tier3`.
+        """
         lc = int(req.P) + len(req.committed) - 1
         d = lc - int(req.exact_len)
         m1 = float(m1)
         candidate = _candidate_token(req)
         self.telemetry.record_margin(d, m1)
-
-        if (
-            not self.paranoid
-            and not req.exact_mode
-            and m1 >= self.table.eps_tier1(d)
-        ):
-            return candidate, 1
+        # ``resolve_tier3`` gets no margin argument, so remember it for the
+        # tier-3 telemetry call.
+        req._tier2_margin = m1
 
         token2, m2, row2 = self._tier2(req, lc)
         if self.paranoid:
@@ -189,12 +191,41 @@ class Guard:
         if d == 0:
             req.exact_len = lc + 1
             self.telemetry.on_fallback(req.rid, 2, m1, d, 1)
-            return token2, 2
+            return token2, True
 
         if m2 >= self.table.eps_tier2(d):
             self.telemetry.on_fallback(req.rid, 2, m1, d, 1)
-            return token2, 2
+            return token2, True
 
+        return token2, False
+
+    def resolve_tier3(self, req) -> int:
+        """Rebuild the drifted positions for one rejected row and return it."""
+        lc = int(req.P) + len(req.committed) - 1
+        d = lc - int(req.exact_len)
+        m1 = float(getattr(req, "_tier2_margin", 0.0))
         token3, forwards = self._tier3(req, lc)
         self.telemetry.on_fallback(req.rid, 3, m1, d, forwards)
-        return token3, 3
+        return token3
+
+    def resolve(self, req, m1: float) -> tuple[int, int]:
+        """Return ``(token, tier)`` for one decode row.
+
+        Direct callers may hand in any row, so this keeps the tier-1 shortcut
+        the guard has always applied.  The engine runs its own tier-1 pass and
+        then calls :meth:`resolve_tier2` / :meth:`resolve_tier3` directly.
+        """
+        lc = int(req.P) + len(req.committed) - 1
+        d = lc - int(req.exact_len)
+        m1 = float(m1)
+        if (
+            not self.paranoid
+            and not req.exact_mode
+            and m1 >= self.table.eps_tier1(d)
+        ):
+            self.telemetry.record_margin(d, m1)
+            return _candidate_token(req), 1
+        token2, accepted = self.resolve_tier2(req, m1)
+        if accepted:
+            return token2, 2
+        return self.resolve_tier3(req), 3

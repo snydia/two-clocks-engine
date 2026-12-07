@@ -5,7 +5,10 @@ so the pooled KV drifts exactly as it would in a normal tier-1 run.  At each
 decode position it records ``d``, the batched margin ``m1``, the batched
 deviation ``delta1`` and the tier-2 deviation ``delta2``.  Positions are split
 50/50 by a stable hash of the request id; half A sets the per-bucket epsilon and
-half B checks the bound.  If the B tail is heavy the run retries with ``S = 4``.
+half B checks the bound.  Evaluation starts at the smallest safety factor
+(``1.15``) and climbs ``SAFETY_LADDER`` while a B-side flip falls outside the
+band or the B tail stays heavy; it stops at the first safety with zero flips and
+no retry, and records every rung it tried.
 
 ``--smoke-cpu`` uses the TinyQwen fixture, small synthetic traces and a small
 position target so it finishes in seconds.  Without it the script needs CUDA.
@@ -38,6 +41,8 @@ from two_clocks.kv_pool import (  # noqa: E402
 from two_clocks.telemetry import bucket_label  # noqa: E402
 
 EPS_FLOOR = 0.03125
+# Smallest safety factor first; bump only when the B-side evidence demands it.
+SAFETY_LADDER = (1.15, 1.5, 2.0, 4.0)
 BUCKET_LABELS = tuple(
     "0" if low == 0 else f"{low}-{high}" for low, high in D_BUCKETS
 )
@@ -267,6 +272,54 @@ def _evaluate(
     return {"eps1": eps1, "eps2": eps2}, {"buckets": buckets, "checks": checks, "retry": retry}
 
 
+def _ladder_rungs(start: float) -> list[float]:
+    """The safety factors to try: ``start`` first, then the next rungs up."""
+    rungs = [float(start)]
+    rungs.extend(rung for rung in SAFETY_LADDER if rung > float(start))
+    return rungs
+
+
+def _calibrate_ladder(
+    records: list[dict], start: float = SAFETY_LADDER[0]
+) -> tuple[
+    float,
+    dict[str, dict[str, float]],
+    dict[str, Any],
+    list[dict[str, Any]],
+]:
+    """Evaluate ascending safety factors until the B-side evidence is clean.
+
+    ``_evaluate`` runs with ``start`` first.  While a B-side flip falls outside
+    the band or the B tail is heavy (the ``retry`` rule), the next ladder rung
+    is tried.  The first safety with zero flips and no retry wins; if every rung
+    fails, the largest one is kept.
+    """
+    ladder: list[dict[str, Any]] = []
+    eps: dict[str, dict[str, float]] = {"eps1": {}, "eps2": {}}
+    report: dict[str, Any] = {"buckets": {}, "checks": {}, "retry": False}
+    safety = float(start)
+    for safety in _ladder_rungs(start):
+        eps, report = _evaluate(records, safety)
+        flips = int(report["checks"]["flips_outside_band_B"])
+        populated = [
+            float(eps["eps1"][label])
+            for label in BUCKET_LABELS
+            if report["buckets"][label]["n_A"] > 0
+        ]
+        ladder.append(
+            {
+                "safety": float(safety),
+                "flips": flips,
+                "retry": bool(report["retry"]),
+                # The largest epsilon the rung assigns to a bucket with A data.
+                "eps1": max(populated) if populated else EPS_FLOOR,
+            }
+        )
+        if flips == 0 and not report["retry"]:
+            break
+    return safety, eps, report, ladder
+
+
 def _table_document(
     eps1: dict[str, float],
     eps2: dict[str, float],
@@ -328,7 +381,25 @@ def main(argv: list[str] | None = None) -> int:
         default=500,
         help="also print progress when the record count crosses this multiple",
     )
+    parser.add_argument(
+        "--safety-factor",
+        type=float,
+        default=None,
+        help=(
+            "pin the starting safety factor instead of the ladder default; "
+            "the ladder still climbs while B-side flips persist"
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.safety_factor is not None and not args.safety_factor >= 1.0:
+        print(
+            "[calibrate] error: --safety-factor must be >= 1.0 "
+            f"(got {args.safety_factor})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
 
     if not args.smoke_cpu and not torch.cuda.is_available():
         print(CUDA_REQUIRED)
@@ -450,11 +521,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    safety = 2.0
-    eps, report = _evaluate(records, safety)
-    if report["retry"]:
-        safety = 4.0
-        eps, report = _evaluate(records, safety)
+    start_safety = (
+        args.safety_factor
+        if args.safety_factor is not None
+        else SAFETY_LADDER[0]
+    )
+    safety, eps, report, ladder = _calibrate_ladder(records, start_safety)
 
     stats_a = _bucket_stats(records, "A")
     transformers_version = __import__("transformers").__version__
@@ -472,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             "min_positions": int(min_positions),
             "positions": len(records),
             "safety_factor": float(safety),
+            "safety_ladder": ladder,
             "eps_floor": EPS_FLOOR,
             "elapsed_s": float(elapsed_s),
             "truncated": bool(truncated),
@@ -501,7 +574,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"[calibrate] done positions={len(records)} elapsed_s={elapsed_s:.1f} "
-        f"truncated={truncated} eps1=[{eps1_text}]",
+        f"truncated={truncated} safety={float(safety):g} "
+        f"flips={int(report['checks']['flips_outside_band_B'])} "
+        f"eps1=[{eps1_text}]",
         flush=True,
     )
     return 0

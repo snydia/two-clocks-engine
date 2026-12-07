@@ -2,7 +2,7 @@
 
 This document is the design of record for the Track 2 submission. It covers the
 inference engine, the exactness argument, the scheduling rules, the ablation,
-the measurement plan and the file interfaces for Milestones 2 to 4.
+the measurement plan and the file interfaces for Milestones 2 to 5.
 
 Read it in this order:
 
@@ -42,11 +42,10 @@ synthetic and public-shaped traces. `benchmark/run_practice.py` runs the
 practice experiment. CPU fixtures and tests live in `tests/` and
 `tests/helpers/`.
 
-Milestone 3 is implemented. The module map and measured CPU verification are
-recorded in F and the Milestone 3 verification record below. Milestone 4's
-runner, validator and live-check tools are implemented; participant-run T4
-validation and measurement remain outstanding. Design targets and T4
-predictions below are not measurements.
+Milestones 3 and 4 are implemented. The module map and verification records
+below distinguish CPU-only evidence from participant-run T4 evidence.
+Milestone 5's guard, scheduler and compact-batch changes are implemented; the
+M5 T4 rerun remains pending, so its expected gap reduction is a hypothesis.
 
 The report file `report.pdf` is hand-typed by the participant and is not part of
 this document.
@@ -125,24 +124,68 @@ while a schema library would add a dependency and still would not implement
 baseline/oracle parity, deadline and scoring guards. These alternatives are
 also recorded as ADRs in `doc/interview_prep.md`.
 
+### As built: Milestone 5
+
+M5 changes the optimized decode and guard path in `two_clocks/engine.py`,
+`guard.py`, `config.py`, `scheduler.py`, and `kv_pool.py`, and makes margin
+calibration choose a safety factor from the ladder in
+`benchmark/calibrate_margin.py`. The default calibration start is `1.15`,
+then `1.5`, `2.0`, and `4.0`; for a bucket the epsilon is
+`max(EPS_FLOOR, 2 * safety * delta_max)`. At the first rung this is
+`2.3 * delta_max`, still greater than the `2 * delta_max` flip bound. The
+calibrator advances when held-out split B has a flip outside the band or a
+heavy tail, and selects the first rung with zero such flips and no retry.
+`--safety-factor` pins a different starting rung/value but does not suppress
+that climb. The written calibration JSON records `safety_factor`,
+`safety_ladder`, and `checks.flips_outside_band_B`.
+
+The request stays in batched decode through its first two tier-3 rebuilds and
+becomes sticky exact at the third (`tier3_sticky_after=3`). Each `step` now
+commits in three ordered passes: (1) all tier-1-safe rows in slot order; (2)
+all tier-2 accepted rows in slot order; (3) only then tier-3 rebuild rows. Thus
+no ready tier-1 or tier-2 token waits behind a tier-3 rebuild. Prefill is
+isolated on any step with a tier-3 rebuild and on steps with at least two
+tier-2 forwards. The existing one-skip anti-starvation rescue permits a busy
+prefill chunk after one skipped step when no tier-3 rebuild occurred; a rebuild
+step itself remains isolated.
+
+Compact active batching is enabled by default: the model batch width `B` is
+the number of live batched decode rows (below the maximum 8). The per-row
+`slot_rows` map in `SlotBatchCache` keeps compact batch rows tied to their
+owning `KVPool` slots; `write_cols`, `position_ids`, `kv_len` slicing and
+logit-row references follow compact batch order, while writes scatter back to
+the mapped pool slots. Exactness remains guarded by the same margin decision
+and tier-2/tier-3 oracle-shaped paths; batching changes shape, not commit
+authority. `decode_rows` records live rows and can be compared to the former
+padded width of 8.
+
+M5's measured T4 diagnosis is recorded separately below. The M5 change itself
+has **not** been measured on T4: the requested 12-step rerun is pending, and
+reducing the pressure tail gap is a hypothesis, not a result.
+
 Implementation details that differ from a simple per-row guard walkthrough:
 
-- Decode still makes one width-8 forward per step over live rows. A live row
-  writes column `P + c - 1`, has `valid_len = P + c`, and masks columns at or
-  beyond that length. Idle rows write `SCRATCH_COL = 832` and attend only
-  column 0. The two-pass commit order is: first commit all rows with
-  `m1 >= eps1(d)` in slot order, then resolve the remaining rows through the
-  guard in slot order.
+- Decode makes one forward per step with compact width equal to the live-row
+  count by default (`B = live rows`, maximum 8). A live row writes column
+  `P + c - 1`, has `valid_len = P + c`, and masks columns at or beyond that
+  length. Compact batch row to pool-slot ownership is explicit in
+  `slot_rows`; fixed-width mode retains idle rows that write `SCRATCH_COL = 832`
+  and attend only column 0. Commits run in three passes: tier 1, accepted tier
+  2, then tier 3.
 - Tier 1 accepts the batch when `m1 >= eps1(d)`. Tier 2 reconstructs a
   `DynamicCache` from pool columns `0..Lc-1`, overwrites `Lc`, and is exact at
   `d == 0`: the prefix cache is oracle-exact, and the B=1 call sees the same
   cache, token and call shape as the oracle, so its argmax is exact and
   `exact_len` advances to `Lc+1`. For `d > 0`, tier 2 is accepted only when
   `m2 >= eps2(d)`; otherwise tier 3 rebuilds from `exact_len` through `Lc` in
-  `d+1` teacher-forced calls. After two rebuilds the request stays sticky exact.
-- Prefill calls `prefill_budget(n_decoders, fallback_ran, skipped_last)`;
-  `n_decoders` is counted from requests still in `Phase.DECODE` after decode
-  passes. SRPF priority is `remaining_chunks - age_ms/300`.
+  `d+1` teacher-forced calls. The request stays batched after its first two
+  rebuilds and becomes sticky exact after its third.
+- Prefill calls `prefill_budget(n_decoders, fallback_ran, skipped_last,
+  tier3_ran, tier2_count)`; `n_decoders` is counted from requests still in
+  `Phase.DECODE` after decode passes. Any tier-3 rebuild or at least two tier-2
+  forwards isolates prefill. A one-skip anti-starvation rescue permits a busy
+  chunk after one skipped step only when no tier-3 rebuild ran. SRPF priority
+  is `remaining_chunks - age_ms/300`.
 - Every trie chunk node stores the argmax after that chunk as `first_token`.
   Consequently an interior matching boundary can serve a full hit and emit
   that boundary's next token without rerunning the final chunk. Trie keys
@@ -170,18 +213,43 @@ oracle.
 Known gaps:
 
 - `two_clocks/margin_table.json` is still uncalibrated (`eps1 = 1.0` in all
-  buckets; `eps2["0"] = 0.0`).
+  buckets; `eps2["0"] = 0.0`); the separate measured calibration sample below
+  does not imply the checked-in table has been replaced.
 - TinyQwen CPU smoke has `fallback_rate = 1.0`; its margins are about
   0.35–0.40, below the conservative epsilon. Optimized is slower than baseline
   there; this is not a T4 latency claim.
 - Five CUDA-marked tests were skipped locally because this machine has no GPU.
-- T4 row-invariance, calibration, calibrated epsilon values, latency/makespan,
-  TTFT and guard gates are not verified. Run `benchmark/probe_row_invariance.py`
-  and `benchmark/calibrate_margin.py` on the participant's Colab T4. Calibration
-  is bounded by a hard time cap (default 1800 s) and prints progress, so a T4
-  run reports positions and ETA as it goes; the measured values themselves are
-  still not verified here.
+- T4 row-invariance, the full calibration/probe gate, official practice JSON,
+  and exactness/latency gates remain not verified. A participant calibration
+  sample and a separate measured regression are documented below; neither
+  verifies all judged shapes or replaces `benchmark/probe_row_invariance.py`.
+  Calibration remains bounded by a hard time cap (default 1800 s).
 - The CPU smoke path uses TinyQwen and no tokenizer or network.
+
+### M5 T4 regression analysis and limits
+
+Participant-run T4 observations (not the pending M5 12-step rerun): exact
+fraction was `1.000` for every variant. Burst p95 TTFT changed from `8448.7`
+to `4217.3 ms` (`20/20`) and makespan was `62.4%` of baseline. Pressure's
+p95 worst gap changed from `400.0` to `885.8 ms` (`4.52/20`); makespan was
+`91.3%` of baseline, and p95 TTFT was `11756.8 ms` versus `12589.8 ms`.
+The Pressure guards passed.
+
+The associated safety-`2.0` calibration covered `20,227` positions and reported
+`flips_outside_band_B = 0`; `delta1_max` ranged `0.0625–0.1016` and
+`delta2_max` ranged `0.0625–0.0977`. At safety `2.0`, `eps1` ranged
+`0.25–0.406`. The live check measured `fallback_rate = 0.219` (Pressure) and
+`0.304` (Burst), `guard_tier3_total = 8`, and `exact_sticky_requests = 4`.
+Pressure wall time was `10.03 s` over `53` steps. These counters localize the
+tail regression to tier-3 rebuild work and sticky demotion, not throughput.
+
+The M5 implementation targets that mechanism by ordering all accepted commits
+before rebuilds, isolating prefill on expensive guard steps, delaying sticky
+demotion to the third rebuild, and compacting the active batch. Its effect on
+the measured T4 tail gap is **not measured**: the 12-step rerun is pending.
+Gap reduction is a hypothesis to test against `guard_tier3_total`,
+`exact_sticky_requests`, per-step `tier3_total`/`tier2_total`,
+`step_wall_ms`, and the replay's pressure gap metric.
 
 ## 0. Ground facts
 
@@ -239,7 +307,7 @@ Public trace facts (tokenizer checked):
 | Object | Content |
 | --- | --- |
 | `queue` | FIFO `deque[ReqState]` of arrived, not yet admitted requests. |
-| `slots` | 8 entries; each is `None` or a `ReqState`. Slot index = row index of the decode batch. |
+| `slots` | 8 entries; each is `None` or a `ReqState`. Compact decode row indices map to slots through `slot_rows`. |
 | `pool` | `KVPool`: one FP16 tensor `[28, 2, 8, 2, 833, 128]` (layers, K/V, slot, KV head, column, head dim), zero-filled, about 191 MB. Column 832 is the scratch column. |
 | `trie` | `PrefixTrie`, empty. |
 | `telemetry` | `Telemetry`, all counters at zero. |
@@ -254,13 +322,13 @@ Public trace facts (tokenizer checked):
    - Full hit (every chunk, including the final chunk, matches): copy the matched KV into the slot columns `0..P-1`. Take the stored first token of the final node. Put it in the emit list of this step. Set `phase = DECODE`, `exact_len = P`. In exact mode (ablation), build `exact_cache` from the nodes instead of the pool slot. With `first_token_reuse = False`, treat the final node as a miss and recompute the final chunk.
    - Partial or no hit: build `prefill_cache` from the matched nodes. Set `next_chunk` to the first unmatched chunk. Set `phase = PREFILL`.
 3. **Emit admission tokens.** Read the first tokens of full hits with one `tolist()` call. Emit each one at once. A request with `n_out == 1` becomes `DONE` and frees its slot.
-4. **Decode forward (one).** Let `D` = decoding requests that are not in exact mode. If `batched_decode` is on and `D` is not empty, run one forward of fixed width 8 through `SlotBatchCache` (C.1). Rows that hold no decoding request are idle rows.
-5. **Argmax and tie-break.** On the GPU, compute for each row: `top1` id with the lowest-id rule, `v1`, `v2` and the margin `m1 = float32(v1) - float32(v2)` (B.4). Copy `[8]` ids and `[8]` margins to the host in one transfer.
-6. **Two-pass commit and emit.** Pass one visits rows in slot order and commits/emits every row with `m1 >= eps_tier1(d)`. Pass two resolves every remaining row through tier 2 and, if needed, tier 3 (B.3), then emits it. Thus a later safe row is committed before any slower fallback row, matching the explicit batch-then-guard order.
-8. **Exact-mode decoders.** For each request in exact mode (ablation, or sticky exact), run one B=1 `oracle_forward` on its `exact_cache` and emit at once.
-9. **Prefill budget.** Compute `K = prefill_budget(n_decoders, fallback_ran, skipped_last)`, where `n_decoders` counts requests still in `Phase.DECODE` after the decode passes. Run up to `K` prefill chunks. Before each chunk, pick the request by SRPF with aging (C.2), then re-match the trie (lazy re-match). Run one `oracle_forward` on one request. Insert the chunk node into the trie. If the chunk is the final chunk, compute the first token, emit it at once, copy the KV into the slot, and set `phase = DECODE`.
-10. **State advance.** For each commit: append the token, set `last_token`; when `len(committed) == n_out`, set `DONE`, free the slot and unpin trie nodes. Update telemetry.
-11. **Return.** Return `None`. The driver delivers new arrivals at the next call.
+4. **Decode forward (one).** Let `D` = decoding requests that are not in exact mode. If `batched_decode` is on and `D` is not empty, run one forward through `SlotBatchCache` (C.1). By default its width is the number of live rows; the per-row pool-slot map preserves ownership.
+5. **Argmax and tie-break.** On the GPU, compute for each row: `top1` id with the lowest-id rule, `v1`, `v2` and the margin `m1 = float32(v1) - float32(v2)` (B.4). Copy `[B]` ids and `[B]` margins to the host in one transfer.
+6. **Three-pass commit and emit.** Pass one commits/emits every tier-1 row with `m1 >= eps_tier1(d)` in slot order. Pass two resolves all remaining rows through tier 2 and commits accepted rows in slot order. Pass three runs tier-3 rebuilds only for rows rejected by tier 2. Thus neither a ready tier-1 nor tier-2 token waits behind a rebuild.
+7. **Exact-mode decoders.** For each request in exact mode (ablation, or sticky exact), run one B=1 `oracle_forward` on its `exact_cache` and emit at once.
+8. **Prefill budget.** Compute `K = prefill_budget(n_decoders, fallback_ran, skipped_last, tier3_ran, tier2_count)`, where `n_decoders` counts requests still in `Phase.DECODE` after decode passes. A tier-3 rebuild or two-or-more tier-2 forwards isolates prefill; a one-skip anti-starvation rescue permits a busy chunk after one skipped step only when no tier-3 rebuild ran. Run up to `K` chunks, selecting with SRPF and aging (C.2), then lazily re-matching the trie. Each chunk uses one oracle-shaped forward.
+9. **State advance.** For each commit: append the token, set `last_token`; when `len(committed) == n_out`, set `DONE`, free the slot and unpin trie nodes. Update telemetry.
+10. **Return.** Return `None`. The driver delivers new arrivals at the next call.
 
 Commit cap: a request commits at most 2 tokens in one step (one at admission or prefill end, one at decode). This is below the cap of 8. The engine asserts `commits_this_step[rid] <= 8`.
 
@@ -268,8 +336,8 @@ Commit cap: a request commits at most 2 tokens in one step (one at admission or 
 
 Policy: one bounded scheduler iteration per call. Here "decoders" means requests in `DECODE` phase, in batched rows or in exact mode.
 
-- If decoders exist: one batched decode forward, plus guard fallbacks, plus `K = 1` prefill chunk.
-- If a guard fallback ran a B=1 forward in this step and decoders exist: `K = 0`. A skip may happen at most one step in a row; the next step must run `K >= 1`. This keeps the decode gap near one forward plus one chunk and prevents prefill starvation.
+- If decoders exist: one batched decode forward, plus guard fallbacks; normally `K = 1` prefill chunk.
+- If any tier-3 rebuild ran, or at least two tier-2 forwards ran, `K = 0` to isolate expensive guard work. The one-skip anti-starvation rescue forces the next eligible busy step to run a chunk, but never overrides a tier-3 rebuild step. This keeps rebuild steps free of prefill while preventing repeated tier-2 suppression from starving prefill.
 - If no decoders exist: `K_idle = 2` chunks with an early stop when any prefill completes, or when the step time passes `Q = 120 ms`.
 - If no work exists: return at once. The driver waits for the next release.
 
@@ -277,7 +345,7 @@ Justification from the documents:
 
 - "Delivery at the next driver step includes any delay in TTFT." Long steps add delay to every new arrival. Short steps let the driver deliver arrivals and the Pressure trigger fast.
 - "Stop after the step that completes every request's token budget" and "Wait until the next release if no admitted or queued work remains" show that the driver calls `step` in a tight loop. The cost of a return is a few microseconds, so short steps cost almost nothing.
-- Decode runs before prefill. A stream that is waiting gets its token before the chunk runs. A guard fallback replaces the chunk, so the max gap does not grow.
+- Decode commits run before prefill. A stream that is waiting gets a tier-1 or tier-2 token before any tier-3 rebuild, and rebuild steps run without prefill.
 - The baseline also does one decode round and one chunk per step. The same quantum makes the comparison fair.
 
 Rejected alternatives: see trade-off table E.6.
@@ -288,14 +356,14 @@ Rejected alternatives: see trade-off table E.6.
 | --- | --- | --- |
 | Prefill | the request (`ReqState.prefill_cache`, HF `DynamicCache`) | contiguous, grows by `torch.cat`, same as the oracle |
 | Trie nodes | `PrefixTrie` | one tensor per node `[28, 2, 2, len, 128]` FP16 |
-| Batched decode | `KVPool` slot (row = slot index) | columns `0..len-1` valid, right padding |
+| Batched decode | `KVPool` slot; compact decode rows map through `slot_rows` | columns `0..len-1` valid, right padding |
 | Exact B=1 paths | a temporary `DynamicCache` built from pool slices (tier 2, tier 3) or the request (`exact_cache`, exact mode) | contiguous |
 
 Rules:
 
 1. At prefill end, the engine copies `prefill_cache` layer KV into `pool[l, 0|1, slot, :, 0:P, :]`, then drops `prefill_cache`. In exact mode, the engine keeps it as `exact_cache` and does not need the pool.
 2. Position ids in decode: row `b` uses `P_b + c_b - 1`, the column where the new KV goes. Exact B=1 calls pass no position ids; HF computes them from the cache length, as the oracle does.
-3. Attention mask in decode: bool `[8, 1, 1, Lb]`, True where `col < len_b` and `len_b = P_b + c_b` (after the write). `Lb = max_b len_b` exactly, with no bucketing. Idle rows attend only column 0 and write to scratch column 832. Exact B=1 calls pass no mask.
+3. Attention mask in decode: bool `[B, 1, 1, Lb]`, True where `col < len_b` and `len_b = P_b + c_b` (after the write). `B` is live-row count in compact mode (default), otherwise 8; `Lb = max_b len_b` exactly, with no bucketing. Fixed-width idle rows attend only column 0 and write to scratch column 832. Exact B=1 calls pass no mask.
 4. Release: when a request is `DONE`, the slot becomes free. Stale finite values stay in the pool. A new owner overwrites columns `0..P-1` before use, and the mask hides the other columns. Zero-fill at creation makes sure that no column holds NaN or Inf, so masked columns cannot poison SDPA.
 5. Trie nodes keep only prompt chunk KV. Decode KV is never shared, because it may hold drift.
 6. Fresh state: `make_engine` builds a new `Engine`. The pool, trie, queue, slots and telemetry are instance fields. `two_clocks/` has no module-level mutable state. `tests/test_fresh_state.py` proves this: two engines in one process give identical outputs and counters for the same trace, and the second engine starts with zero trie nodes.
@@ -330,13 +398,13 @@ def oracle_forward(model, input_ids: torch.Tensor, cache: DynamicCache) -> torch
 
 Two runs give bitwise-equal results when they launch the same kernels with the same shapes and the same input bits on the same GPU model and SM count, in one stream. cuBLAS and PyTorch reductions are deterministic under these conditions. The engine does not use atomics-based kernels.
 
-| Operation | Divergence between batched decode (B=8) and oracle decode (B=1) | Reason |
+| Operation | Divergence between batched decode (B=live rows, up to 8) and oracle decode (B=1) | Reason |
 | --- | --- | --- |
 | Embedding gather | Cannot diverge | pure copy |
 | Elementwise ops (SiLU, mul, residual add, casts) | Cannot diverge | per-element, no reduction |
 | RoPE | Cannot diverge | per-element; the cos/sin product has K=1 |
 | Argmax on identical logits | Cannot diverge | deterministic with the lowest-id rule (B.4) |
-| Linear GEMMs (q, k, v, o, gate, up, down, lm_head) | Can diverge | M changes from 1 to 8; cuBLAS picks a different kernel or split-K, so the sum order changes |
+| Linear GEMMs (q, k, v, o, gate, up, down, lm_head) | Can diverge | M changes from 1 to the number of live rows; cuBLAS picks a different kernel or split-K, so the sum order changes |
 | RMSNorm | Can diverge | the PyTorch reduction config depends on the number of rows |
 | SDPA | Can diverge | B=1 decode: no mask, `enable_gqa=True`; batched: bool mask and `repeat_kv`; the backend and tile split can change with `Lb` |
 | Decode KV written by a batched forward | Can diverge (drift) | it is the output of the GEMMs above; later positions read it |
@@ -366,7 +434,7 @@ The literal guard ("if top1 - top2 < epsilon, recompute that single request at B
    - If `d > 0`: commit if `m2 >= eps2(d)`. Else go to tier 3.
 3. **Tier 3 (exact rebuild).** Build a `DynamicCache` from pool columns `0..exact_len-1`. Run teacher-forced B=1 `oracle_forward` calls, one per position, over the committed tokens at positions `exact_len..Lc` (`d + 1` forwards). Write each new KV into the pool. The last call gives exact logits; commit its argmax. Set `exact_len = Lc + 1`. Increment `tier3_count`.
    - The committed tokens are oracle tokens (the guard holds by induction), so each teacher-forced call equals the oracle decode call bitwise.
-   - After 2 tier-3 rebuilds, the request enters sticky exact mode: it keeps the rebuilt `DynamicCache` as `exact_cache`, leaves the batched rows, and runs B=1 `oracle_forward` each step (like the ablation). Each position is rebuilt at most once, so the cost per request is bounded by `2 * 64` extra forwards.
+   - After 3 tier-3 rebuilds, the request enters sticky exact mode: it keeps the rebuilt `DynamicCache` as `exact_cache`, leaves the batched rows, and runs B=1 `oracle_forward` each step (like the ablation). Each position is rebuilt at most once, so the cost per request is bounded by `3 * 64` extra forwards before sticky mode.
    - Tier 3 runs inline in the current step (open decision O4).
 
 Paranoid mode (`TWO_CLOCKS_PARANOID=1`):
@@ -401,7 +469,7 @@ def top1_margin(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 Flip bound. Let `o` be the oracle logits and `b` the batched logits, with `|b_v - o_v| <= δ` for every `v`. If the batched argmax `j` differs from the oracle argmax `i`, then `b_j >= b_i`, so `m1 <= b_j - b_i <= (o_j + δ) - (o_i - δ) <= 2δ`. So `m1 > 2δ` proves no flip.
 
-Rule: `eps(d) = max(1/32, 2 * S * Δmax(d))` with safety factor `S = 2`, which gives `4 * Δmax(d)`. Buckets of `d`: `0`, `1-8`, `9-16`, `17-32`, `33-64`.
+Rule: `eps(d) = max(1/32, 2 * S * Δmax(d))`. Calibration starts at `S = 1.15`, giving `2.3 * Δmax(d)`, which remains above the proven `2 * Δmax(d)` flip bound; it climbs the ladder `1.15 -> 1.5 -> 2.0 -> 4.0` if held-out split B has an out-of-band flip or heavy tail. Buckets of `d`: `0`, `1-8`, `9-16`, `17-32`, `33-64`.
 
 Initial table before calibration (`calibrated: false`): `eps1 = 1.0` for every bucket; `eps2["0"] = 0.0` (tier 2 at `d = 0` is exact); `eps2 = 1.0` for other buckets.
 
@@ -428,12 +496,12 @@ Calibration procedure on the T4 (`benchmark/calibrate_margin.py`):
 2. For each request, run the oracle and store per-position FP16 logits on the CPU.
 3. Run the engine in teacher-forced calibration mode: the replay schedule is real, but each row commits the oracle token, so the KV drift is the same as in normal tier-1 runs.
 4. At each decode position, record: `d`, `m1`, `Δ1(d)` (batched vs oracle, L-infinity over the vocabulary, float32), and `Δ2(d)` (tier-2 B=1 on current KV vs oracle, computed without write-back).
-5. Split positions 50/50 by request hash. On half A, compute `Δmax_A(d)` per bucket and `eps`. On half B, check: zero flips with `m1 >= eps1(d)`, and `Δmax_B(d) <= eps/2`.
-6. If `Δmax_B(d) > 1.5 * Δmax_A(d)` for any bucket, the tail is heavy; set `S = 4` and repeat step 5.
+5. Split positions 50/50 by request hash. On half A, compute `Δmax_A(d)` per bucket and the epsilon for the current rung. On held-out half B, check zero flips with `m1 >= eps1(d)` and `Δmax_B(d) <= eps/2`.
+6. Try the safety ladder `1.15 -> 1.5 -> 2.0 -> 4.0`; advance while B has an out-of-band flip or the B tail is heavy (`Δmax_B(d) > 1.5 * Δmax_A(d)` for any bucket). Select the first rung with zero B flips and no retry; the report records every rung, its `eps1`, flip count and retry result.
 7. Write the table with `calibrated: true`, the sample count, and the environment strings.
 8. Run the public traces in paranoid mode. `flips_outside_band` must be 0.
 
-If calibration shows the guard cannot be safe (half B fails with `S = 4`, or `Δ` grows without bound with `d`, or the fallback rate at the calibrated epsilon is above 30%), use Plan B (B.6). Exactness outranks latency.
+If calibration shows the guard cannot be safe (half B still fails at `S = 4`, or `Δ` grows without bound with `d`, or the fallback rate at the calibrated epsilon is above 30%), use Plan B (B.6). Exactness outranks latency.
 
 ### B.6 Decision gate G1 (start of M3 on the T4) and Plan B
 
@@ -453,8 +521,8 @@ Lean exact forward (stretch goal or Plan B): a re-implementation of the Qwen2 fo
 
 - Assumption: the per-position deviation `Δ1` in judged runs is exchangeable with the calibration samples (same GPU model, same kernels, same shapes, similar prompts).
 - Measured quantity: `Δmax` over `N` calibration positions per bucket.
-- Bound: under exchangeability, `P(Δ_new > Δmax_N) <= 1/(N+1)`. A miss needs `Δ_new > 2 Δmax` (because `eps = 4 Δmax` and a flip needs `m1 <= 2 Δ_new`), and an oracle margin inside the band.
-- With `N = 20,000` and a band rate of about 5%: miss rate per position ≤ `5e-5 × 0.05 = 2.5e-6`. Per trace (at most 24 × 64 = 1,536 positions): ≤ 0.4%. With `N = 100,000`: ≤ 0.08% per trace. Use more samples if time permits.
+- Bound: under exchangeability, `P(Δ_new > Δmax_N) <= 1/(N+1)`. For the selected factor `S`, an unseen deviation exceeds the empirical epsilon half-band when `Δ_new > S * Δmax`; a flip also requires an oracle margin inside the band. At `S=1.15`, this is an empirical held-out safety check, not a distribution-free guarantee for unobserved tails. The B-side zero-flip gate remains mandatory.
+- The participant's `20,227`-position run recorded `flips_outside_band_B = 0`; this supports that sample only. It does not establish probability for hidden shapes or remove the need for exact tier-2/tier-3 checks.
 - Proof that the guard does not do all the work: `fallback_rate = guard_tier2_total / guard_rows_checked`. The report shows the fraction of decode tokens committed straight from the batched forward (`1 - fallback_rate`). Target: below 10% with the initial table and below 3% after calibration. The value is a measurement, not a promise.
 
 ---
@@ -463,22 +531,22 @@ Lean exact forward (stretch goal or Plan B): a re-implementation of the Qwen2 fo
 
 ### C.1 Batched decode
 
-Rule: each step runs at most one batched decode forward. Its rows are the 8 pool slots. Every request in `DECODE` phase that is not in exact mode is a live row. Other rows are idle rows.
+Rule: each step runs at most one batched decode forward. By default its width `B` equals the number of requests in `DECODE` phase that are not in exact mode; fixed-width mode may retain all 8 pool slots. In compact mode, `slot_rows[batch_row]` maps each batch row back to its `KVPool` slot.
 
 Inputs of the forward:
 
 | Input | Shape | Value |
 | --- | --- | --- |
-| `input_ids` | `[8, 1]` int64 | `last_token` for live rows, 0 for idle rows |
-| `position_ids` | `[8, 1]` int64 | `P_b + c_b - 1` for live rows, 0 for idle rows |
-| `attention_mask` | dict `{"full_attention": mask}`, mask `[8, 1, 1, Lb]` bool | True where `col < P_b + c_b`; idle rows: True only at column 0 |
-| `past_key_values` | `SlotBatchCache` | per-row write column `P_b + c_b - 1`; idle rows write column 832 |
+| `input_ids` | `[B, 1]` int64 | `last_token` for each live row; fixed-width idle rows use 0 |
+| `position_ids` | `[B, 1]` int64 | `P_b + c_b - 1` for live rows; fixed-width idle rows use 0 |
+| `attention_mask` | dict `{"full_attention": mask}`, mask `[B, 1, 1, Lb]` bool | True where `col < P_b + c_b`; fixed-width idle rows: True only at column 0 |
+| `past_key_values` | `SlotBatchCache` | each batch row writes its `P_b + c_b - 1` column into its mapped pool slot; fixed-width idle rows write column 832 |
 | `logits_to_keep` | int | 0 (q_len is 1) |
 
 `SlotBatchCache(Cache)` holds 28 `SlotDecodeLayer` objects. `SlotDecodeLayer.update(key_states, value_states, *args, **kwargs)`:
 
-1. `key_states` has shape `[8, 2, 1, 128]`. Write it with one `index_put_` into `pool[l, 0][rows, :, write_col, :]`. Do the same for values.
-2. Return the views `pool[l, 0][:, :, :Lb, :]` and `pool[l, 1][:, :, :Lb, :]`.
+1. `key_states` has shape `[B, 2, 1, 128]`. Scatter each row with `index_put_` into its mapped pool slot and `write_col`; do the same for values.
+2. Gather the mapped slots back in batch order and return K/V sliced to `:Lb`. Fixed-width identity mapping can return the pool views directly.
 
 `SlotBatchCache.get_seq_length()` returns `Lb - 1`. The pool is the single owner; the cache object is rebuilt per step and holds only views and indices.
 
@@ -489,7 +557,7 @@ Padding choice: right padding (valid columns start at column 0).
 
 Padding invariance argument: a masked column gets `-inf` before softmax, so its weight is exactly 0 and adds exactly 0 to the weighted sum. Masked columns hold finite values (zero-fill), so `0 * value = 0` and no NaN appears. The output can still differ in the last bits from B=1, because the reduction length `Lb`, the tile split, the backend (`repeat_kv` with a mask vs `enable_gqa` without) and the GEMM row count M=8 all change the summation order. The margin guard covers these differences.
 
-Fixed width 8: shapes stay constant except `Lb`, which keeps the kernel selection stable and avoids a compact-gather step per step. Idle rows cost little, because weight reads dominate decode time.
+Compact width: batch shape follows active decode rows, avoids idle-row model work, and uses an explicit gather/scatter map. The rejected fixed width 8 keeps shapes constant and avoids the gather but spends work on idle rows; per-request decode avoids batch-shape drift but loses shared weight reads. The exactness guard remains responsible for batch-vs-oracle numerical differences.
 
 ### C.2 Adaptive chunked prefill with SRPF and aging
 
@@ -636,7 +704,7 @@ the timed loop). `telemetry_snapshot()` flushes on demand. Record fields:
 
 ```json
 {"step": 17, "t_start_ms": 412.3, "t_end_ms": 449.8, "arrivals": ["b4"], "admitted": ["b4"],
- "decode_rows": 7, "decode_ms": 31.2,
+ "decode_rows": 7, "decode_ms": 31.2, "tier2_total": 2, "tier3_total": 1,
  "fallbacks": [{"rid": "b2", "tier": 2, "margin": 0.41, "d": 3}],
  "prefill": [{"rid": "b4", "chunk_index": 0, "tokens": 128, "ms": 34.0}],
  "prefix_hits": [{"rid": "b9", "chunks": 2, "full": true}],
@@ -666,9 +734,10 @@ Times are engine-clock ms from the first `step` call. The judge's own timestamps
 
 | Option | Decision | Reason |
 | --- | --- | --- |
-| Fixed-width (8) slot batch for decode only, prefill one request per forward | Chosen | Decode cost is weight-read and launch bound, so 8 rows cost about one row. Prefill stays exact (rule P1). Constant shapes keep kernel choice stable. |
+| Compact active batch for decode only (`B = live rows`), prefill one request per forward | Chosen in M5 | Avoids idle-row model work; `slot_rows` scatters writes to owning pool slots and gathers KV back in batch order. Exactness remains guarded. |
 | Mixed prefill and decode in one forward (vLLM-style chunked batch) | Rejected | Prefill rows change GEMM shapes, so prefill KV and the first token lose bitwise exactness. A guard cannot fix KV, only argmax. |
-| Compact dynamic batch (only live rows, B = 1..8) | Rejected | A gather per step and up to 8 GEMM shapes. Each shape needs its own calibration bucket. The time gain is small because idle rows are cheap. |
+| Fixed width 8 with idle rows | Rejected for the default M5 path | Stable shapes avoid gather/scatter, but still spend model work on rows without active decoders. |
+| Per-request B=1 decode | Rejected | Avoids batch-shape differences but loses shared weight reads and batched decode throughput. |
 
 ### E.2 Exactness strategy
 
@@ -682,7 +751,7 @@ Times are engine-clock ms from the first `step` call. The judge's own timestamps
 
 | Option | Decision | Reason |
 | --- | --- | --- |
-| SRPF with aging (`remaining_chunks - age_ms/300`), 1 chunk per step with decoders, 2 when idle | Chosen | Simulation: SRPF beats FIFO (1,884 vs 2,018 ms Burst p95). Aging bounds the wait at 1.8 s. One chunk per step keeps the gap at `FB + FC`. |
+| SRPF with aging (`remaining_chunks - age_ms/300`), normally 1 chunk per busy step and 2 when idle | Chosen | Simulation: SRPF beats FIFO (1,884 vs 2,018 ms Burst p95). Aging bounds the wait at 1.8 s. M5 isolates prefill on tier-3 rebuilds and 2+ tier-2 steps, with a one-skip rescue. |
 | FIFO oldest-first (baseline policy) | Rejected | Long prompts block short ones; worse Burst p95. Kept as the `prefill_policy` extra ablation. |
 | K = 2 chunks per step while decoders exist | Rejected | Simulation: the Pressure gap ratio falls to 2.25x (CPU-bound) or 1.65x (GPU-bound), below the 2x target. |
 
@@ -718,9 +787,23 @@ Times are engine-clock ms from the first `step` call. The judge's own timestamps
 | Turn off prefix reuse | Rejected as judged ablation, kept as extra | Shows only Burst effect on the public traces; Pressure saves 4 chunks. |
 | Replace SRPF with FIFO | Rejected as judged ablation, kept as extra | Small effect (about 7% on Burst in simulation); weak evidence. |
 
+### E.8 M5 margin, stickiness and guard scheduling
+
+| Choice | Decision | Reason |
+| --- | --- | --- |
+| Start at safety 1.15 and climb 1.5, 2.0, 4.0 only when held-out B requires it | Chosen | The starting epsilon is `2.3 × delta_max`, above the theoretical `2 × delta_max` flip bound; B must show zero out-of-band flips at the selected rung. |
+| Keep safety 2.0 as the unconditional starting point | Rejected | The participant's measured `eps1` was 0.25–0.406 and live `fallback_rate` remained 0.219/0.304; this keeps the old margin without testing lower rungs against held-out B evidence. |
+| Drop the margin guard and trust batch argmax | Rejected | It can commit a flipped batched candidate and violates the exact-output contract. |
+| Enter sticky exact mode after the third tier-3 rebuild | Chosen | The first two clean rebuilds restore exact prefix history and allow batched decode again; repeated rebuild evidence is needed before permanent B=1 mode. |
+| Enter sticky exact mode after the first rebuild | Rejected | One recovered drift event would permanently remove the request from batching. |
+| Never enter sticky exact mode | Rejected | Persistent rebuild-prone requests can repeatedly pay tier-3 work. |
+| Commit tier 1, then accepted tier 2, then tier 3; isolate prefill on rebuild and 2+ tier-2 steps | Chosen | The measured Pressure symptom was 885.8 ms p95 worst gap vs 400.0 ms, with 8 tier-3 rebuilds; no ready tier-1/tier-2 token waits behind a rebuild. |
+| Resolve each row fully before considering the next | Rejected | An early tier-3 row blocks later rows that can already commit at tier 1 or tier 2. |
+| Run prefill on every step regardless of rebuilds | Rejected | Chunk work extends the already-long rebuild step and worsens the stream tail; the one-skip rescue handles starvation without overriding rebuild isolation. |
+
 ---
 
-## F. File-by-file interfaces (M2 to M4)
+## F. File-by-file interfaces (M2 to M5)
 
 General rules:
 
@@ -739,13 +822,13 @@ General rules:
 | `oracle.py` | M2 — done | single-request oracle |
 | `request.py` | M2 — done | request validation and `ReqState` |
 | `baseline.py` | M2 — done | literal reference baseline engine |
-| `config.py` | M3 — done | frozen `EngineConfig` |
+| `config.py` | M3/M5 — done | frozen `EngineConfig`; `tier3_sticky_after=3`, `compact_decode=True` |
 | `telemetry.py` | M3 — done | counters and buffered JSONL trace |
-| `kv_pool.py` | M3 — done | `KVPool`, `SlotBatchCache`, `SlotDecodeLayer` |
+| `kv_pool.py` | M3/M5 — done | `KVPool`, `SlotBatchCache`, `SlotDecodeLayer`; compact row-to-slot gather/scatter map |
 | `prefix_cache.py` | M3 — done | `PrefixTrie`, `TrieNode` |
-| `scheduler.py` | M3 — done | SRPF picker and prefill budget |
-| `guard.py` | M3 — done | `MarginTable`, three-tier guard |
-| `engine.py` | M3 — done | `TwoClocksEngine`, `make_engine` |
+| `scheduler.py` | M3/M5 — done | SRPF picker and tier-aware prefill budget with one-skip rescue |
+| `guard.py` | M3/M5 — done | `MarginTable`, three-tier guard; sticky exact after 3 tier-3 rebuilds |
+| `engine.py` | M3/M5 — done | `TwoClocksEngine`, `make_engine`; three-pass commits and compact active decode |
 | `margin_table.json` | M3 — present, uncalibrated | initial epsilon table (B.5) |
 
 Signatures:
@@ -812,7 +895,8 @@ class EngineConfig:
     k_idle: int = 2
     idle_quantum_ms: float = 120.0
     aging_ms_per_chunk: float = 300.0
-    tier3_sticky_after: int = 2
+    tier3_sticky_after: int = 3
+    compact_decode: bool = True
     prefix_budget_bytes: int = 1 << 30
     paranoid: bool = False
     trace_path: str | None = None
@@ -843,7 +927,8 @@ class KVPool:
 class SlotDecodeLayer:                       # subclass of transformers.cache_utils CacheLayerMixin
     def update(self, key_states, value_states, *args, **kwargs) -> tuple[torch.Tensor, torch.Tensor]: ...
 class SlotBatchCache(Cache):
-    def __init__(self, pool: KVPool, write_cols: torch.Tensor, kv_len: int) -> None: ...
+    def __init__(self, pool: KVPool, write_cols: torch.Tensor, kv_len: int,
+                 rows: torch.Tensor | None = None) -> None: ...
     def get_seq_length(self, layer_idx: int = 0) -> int: ...
 @dataclass
 class DecodeInputs:
@@ -874,7 +959,8 @@ class PrefillScheduler:
     def __init__(self, policy: Literal["srpf", "fifo"], aging_ms_per_chunk: float) -> None: ...
     def pick(self, candidates: Sequence[ReqState], now_ms: float) -> ReqState | None: ...
 def prefill_budget(n_decoders: int, fallback_ran: bool, skipped_last: bool,
-                   cfg: EngineConfig) -> int: ...
+                   cfg: EngineConfig, *, tier3_ran: bool = False,
+                   tier2_count: int = 0) -> int: ...
 
 # guard.py
 @dataclass(frozen=True)
@@ -925,10 +1011,10 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
 | `benchmark/load_target.py` | M2 — done | `PracticeContext`, pinned target loader, and `load_tiny(seed=0, device="cpu")`. The tiny shape is vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64. |
 | `benchmark/run_practice.py` | M2/M3 — done; M4 oracle export implemented, T4 run outstanding | CLI: `--out PATH [--inputs PATH] [--trials N] [--variants LIST] [--workloads LIST] [--oracle-out PATH] [--smoke-cpu] [--telemetry-dir PATH]`; `--oracle-out` writes `{workload: {request_id: token_ids}}`. Baseline uses the reference factory; optimized and ablation use `two_clocks.engine.make_engine`. |
 | `benchmark/validate_results.py` | M4 — implemented, T4 run outstanding | `validate(doc, inputs=None, *, require_t4=False, oracle=None) -> list[str]`; `summarize(doc, inputs=None) -> str`; CLI: `PATH [--inputs PATH] [--oracle PATH] [--require-t4] [--summary]`; exit 1 on validation errors. Checks exact schema, baseline/oracle parity, 90 s deadline and 125% guards; CPU smoke skips guard enforcement and score reporting. |
-| `benchmark/calibrate_margin.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--max-seconds 1800`, `--progress-every 500`, `--smoke-cpu`. Procedure B.5; prints progress and records `elapsed_s`/`truncated`. |
+| `benchmark/calibrate_margin.py` | M3/M5 — implemented; one participant T4 sample recorded, full gate not verified | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--max-seconds 1800`, `--progress-every 500`, `--safety-factor S` (optional starting rung; default 1.15), `--smoke-cpu`. Tries ladder `1.15, 1.5, 2.0, 4.0`; result JSON records selected `safety_factor`, per-rung `safety_ladder`, and `flips_outside_band_B`. |
 | `benchmark/probe_row_invariance.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
 | `benchmark/live_check.py` / `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 — implemented, T4 run outstanding | `live_check.py` CLI: `--variant optimized|ablation`, `--config PATH`, `--out PATH`, `--smoke-cpu`, `--inputs PATH`; `mini_trace.py` is its alias. Runs both parts after warmup, checks exactness against the oracle, and prints per-request timing rows, commit timeline and counters. |
-| `benchmark/run_colab_all.py` / `benchmark/t4_experiment.py` | M4 — implemented, T4 run outstanding | `run_colab_all.py` CLI: `--all [--out-dir results] [--trials 3] [--skip-calibration] [--skip-probe] [--install] [--dry-run]`; `t4_experiment.py` is its alias. Runs the 11-step pipeline described in the M4 as-built section. |
+| `benchmark/run_colab_all.py` / `benchmark/t4_experiment.py` | M4/M5 — implemented, requested 12-step M5 rerun pending | `run_colab_all.py` CLI: `--all [--out-dir results] [--trials 3] [--skip-calibration] [--skip-probe] [--install] [--dry-run]`; `t4_experiment.py` is its alias. Pipeline calibration uses the M5 ladder unless calibration is skipped. |
 
 #### Driver and metric definitions as built
 
@@ -1010,15 +1096,18 @@ Helpers:
 | `test_kv_pool.py` | M3 — done | slot batch logits equal per-row B=1 logits (TinyQwen, tolerance 1e-5; ScriptedCausalLM bitwise); idle rows and stale columns do not change live rows; no NaN |
 | `test_prefix_cache.py` | M3 — done | exact-key hits only; partial vs full key; near match shares only earlier chunks; pin, LRU eviction, budget; fresh trie per engine |
 | `test_scheduler.py` | M3 — done | SRPF order; aging overtakes after 300 ms per chunk; 1,800 ms bound; `K` rules |
-| `test_guard.py` | M3 — done | tier 1 commit; tier 2 at d=0 exact; tier 3 rebuild exact under drift; sticky after 2 rebuilds; artificial batched tie resolved to the lowest id; paranoid counters |
+| `test_guard.py` | M3/M5 — done | tier 1 commit; tier 2 at d=0 exact; tier 3 rebuild exact under drift; sticky after 3 rebuilds; artificial batched tie resolved to the lowest id; paranoid counters |
 | `test_exactness_guard.py` | M3 — done | five focused exactness-guard cases, including fallback and drift behavior |
 | `test_exactness_matrix.py` | M3 — done | 14 guard/exactness combinations using mask-aware injected batch and KV drift |
 | `test_engine_exactness_cpu.py` | M3 — done | optimized and ablation equal oracle on public-shaped and synthetic traces (TinyQwen and mask-aware DriftLM with `batch_delta` and `kv_drift`); full prefix hits emit the correct first token |
-| `test_engine_ordering.py` | M3 — done | safe batch commits precede guarded-row resolution |
+| `test_engine_ordering.py` | M3/M5 — done | three-pass tier-1/tier-2/tier-3 commit order and prefill isolation |
 | `test_stress_engine.py` (`slow`) | M3 — done | stress traces: exact output, commit/active limits, completion and no deadlock |
 | `test_fresh_state.py` | M3 — done | two engines give identical outputs and counters; second engine starts empty; no module-level mutable state |
 | `test_submission_adapter.py` | M3 — done | `submission.make_engine` returns fresh engines for both variants; rejects unknown variants; emits Python `int` |
 | `test_cuda_gated.py` (`cuda`) | M3 — implemented, T4 not verified | on a T4: public traces, optimized and ablation equal oracle; paranoid `flips_outside_band = 0` |
+| `test_compact_decode.py` | M5 — done | compact active widths, row-to-slot scatter/gather, logits-to-request mapping and exact outputs |
+| `test_calibration.py` | M5 — done | held-out B flips, safety-ladder climb, `--safety-factor` start, and ladder fields |
+| `test_m5_edge.py`, `test_m5_integration.py` | M5 — done | sticky threshold, pass ordering, tier-aware prefill rescue, compact decode and end-to-end behavior |
 
 `filterwarnings = error` turns third-party warnings into failures. If transformers emits a known harmless warning, add a narrow `ignore` entry with the exact message and module, plus a comment. Do not add a broad ignore.
 
@@ -1147,19 +1236,38 @@ it on a T4.
   runner. The independent oracle export is available as
   `benchmark/run_practice.py --oracle-out PATH`; the README documents both the
   full pipeline and standalone measurement/validation commands.
-- Every T4-only gate is **not verified** until the participant runs it:
+- At the M4 handoff, every T4-only acceptance gate was **not verified**:
   `probe_row_invariance.py` on a real T4; margin calibration and its written
   table on a T4; a T4 `results/practice.json`; `live_check.py` on a real T4;
   and the live check's under-5-minute runtime. The T4 CUDA suite, exact T4
   parity, calibrated guard safety, 125% latency guards and actual score are
-  likewise not verified. No T4 measurements are claimed here.
+  likewise not verified as full M4/M5 acceptance gates. No full-pipeline
+  result is claimed here; partial participant T4 observations are documented
+  in the M5 regression analysis above.
+
+## Milestone 5 verification
+
+- Full CPU suite: `489 passed, 5 skipped`, zero warnings, about 387 s. The
+  skipped tests are CUDA-gated; this is not a T4 rerun of the M5 implementation.
+- M5 implementation and regression documentation are present: safety ladder,
+  delayed sticky exact transition, three-pass commit order, tier-aware prefill
+  isolation/rescue and compact active batching. The selected T4 symptom and
+  measurements that motivated these changes are recorded above.
+- The M5 T4 effect is **not measured**. Its requested 12-step rerun is pending;
+  the predicted reduction in Pressure p95 worst gap remains a hypothesis.
+- Keep the remaining T4 gates not verified: row-invariance probe; full
+  calibration/table gate across judged shapes; T4 `results/practice.json` and
+  independent validation; full live-check runtime gate; T4 CUDA exactness and
+  parity across traces; 125% latency guards on required practice/official
+  traces; and actual score. The participant's 20,227-position calibration
+  sample and live-check regression counters do not discharge these gates.
 
 ## H. Risk register
 
 | Risk | Detection signal | Mitigation |
 | --- | --- | --- |
 | Guard fallback rate too high | `fallback_rate` > 10% after calibration; Pressure ratio < 2x | Calibrate with more samples; check `margin_hist_by_d`; if Δ is large, adopt the lean exact forward (B.6) |
-| KV drift causes tier-3 storms | `guard_tier3_total` per trace > 0.5; `step_wall_ms` spikes | Gate G1; sticky exact mode after 2 rebuilds; Plan B exact decode |
+| KV drift causes tier-3 storms | `guard_tier3_total` per trace > 0.5; `step_wall_ms` spikes | Inspect three-pass ordering, prefill isolation and sticky transition after 3 rebuilds; compare tier-3 totals and pressure gaps before/after M5; Plan B exact decode |
 | A1 mismatch (oracle call shape differs) | official Qwen canary mismatch; first mismatch at position 0 | Switch `ORACLE_LOGITS_TO_KEEP`; compare with HF `generate` on the canary input; debug the first different token as the brief says |
 | Prefill padding divergence | any prefill-position mismatch in paranoid runs | Design has no prefill padding or batching (rules P1, P2); test `test_engine_exactness_cpu.py` covers non-aligned lengths |
 | T4 throughput lower than assumed | measured F1, FB, FC from telemetry differ from I.1 by > 30% | Re-run the simulator with measured costs; tune `k_idle` and `idle_quantum_ms` only (not chunk size) |

@@ -181,7 +181,34 @@ def test_small_margin_at_drift_gt_zero_escalates_to_tier_three(
     assert not rebuilt["exact_mode"]
 
 
-def test_two_rebuilds_enter_sticky_exact_mode(drift_config, tmp_path) -> None:
+def test_two_rebuilds_do_not_enter_sticky_exact_mode(drift_config, tmp_path) -> None:
+    prompt_len = 130
+    rule = margin_rule(VOCAB, big_parity=(prompt_len + 1) % 2)
+    model = DriftLM(
+        drift_config, rule, batch_delta=BATCH_DELTA, kv_drift=KV_DRIFT
+    )
+    prompt = [(index * 7) % VOCAB for index in range(prompt_len)]
+    config = make_trace_config(tmp_path, "two_rebuilds")
+    spy, snapshot, trace_rows = run_guard_case(
+        model, prompt, 6, tmp_path, config=config
+    )
+
+    records = fallback_records(trace_rows)
+    assert [record["tier"] for record in records] == [3, 3]
+    assert snapshot["guard_tier3_total"] == 2
+    assert snapshot["guard_tier3_forwards"] == 4
+    # The sticky threshold is three clean rebuilds, so two leave the request
+    # on the batched rows.
+    assert snapshot["exact_sticky_requests"] == 0
+    assert all(
+        row["g0"]["exact_mode"] is False
+        for row in spy.after_step
+        if "g0" in row
+    )
+    assert len(records) == 2
+
+
+def test_three_rebuilds_enter_sticky_exact_mode(drift_config, tmp_path) -> None:
     prompt_len = 130
     rule = margin_rule(VOCAB, big_parity=(prompt_len + 1) % 2)
     model = DriftLM(
@@ -190,25 +217,29 @@ def test_two_rebuilds_enter_sticky_exact_mode(drift_config, tmp_path) -> None:
     prompt = [(index * 7) % VOCAB for index in range(prompt_len)]
     config = make_trace_config(tmp_path, "sticky")
     spy, snapshot, trace_rows = run_guard_case(
-        model, prompt, 6, tmp_path, config=config
+        model, prompt, 8, tmp_path, config=config
     )
 
     records = fallback_records(trace_rows)
-    assert [record["tier"] for record in records] == [3, 3]
+    assert [record["tier"] for record in records] == [3, 3, 3]
     assert all(record["d"] == 1 for record in records)
-    assert snapshot["guard_tier3_total"] == 2
-    assert snapshot["guard_tier3_forwards"] == 4
+    assert snapshot["guard_tier3_total"] == 3
+    assert snapshot["guard_tier3_forwards"] == 6
     assert snapshot["exact_sticky_requests"] == 1
 
-    # After the second rebuild the request left the batched rows for good and
+    # After the third rebuild the request left the batched rows for good and
     # stayed in exact mode until it completed.
-    sticky = spy.after_step[4]["g0"]
-    assert sticky["exact_mode"] is True
+    sticky_index = next(
+        index
+        for index, row in enumerate(spy.after_step)
+        if row.get("g0", {}).get("exact_mode") is True
+    )
+    sticky = spy.after_step[sticky_index]["g0"]
     assert sticky["exact_len"] == prompt_len + sticky["committed"] - 1
     final = spy.after_step[-1].get("g0", spy.after_step[-2].get("g0"))
     assert final is not None and final["exact_mode"] is True
     # No further fallbacks exist once sticky exact mode took over.
-    assert len(records) == 2
+    assert len(records) == 3
 
 
 def test_batch_delta_alone_stays_exact_everywhere(drift_config, tmp_path) -> None:

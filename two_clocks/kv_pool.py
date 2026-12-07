@@ -140,13 +140,24 @@ class SlotDecodeLayer(CacheLayerMixin):
         layer_idx: int,
         write_cols: torch.Tensor,
         kv_len: int,
+        rows: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         self.pool = pool
         self.layer_idx = int(layer_idx)
         self.write_cols = write_cols
+        # The batch width follows ``write_cols``: the fixed 8-row path passes
+        # eight entries, the compact path passes one per live row.
+        self.width = int(write_cols.numel())
         self.kv_len = int(kv_len)
-        self.rows = torch.arange(pool.width, device=pool.device)
+        # ``rows`` maps each batch row to its pool slot.  The fixed path omits
+        # it (batch row == slot); the compact path passes the live slots.
+        if rows is None:
+            rows = torch.arange(self.width, device=pool.device)
+        self.slot_rows = rows
+        self.gather_rows = self.width != pool.width or not torch.equal(
+            self.slot_rows, torch.arange(self.width, device=pool.device)
+        )
         self.heads = torch.arange(pool.kv_heads, device=pool.device)
         self.dims = torch.arange(pool.head_dim, device=pool.device)
         self.is_initialized = True
@@ -154,8 +165,8 @@ class SlotDecodeLayer(CacheLayerMixin):
         self.device = pool.device
 
     def _index(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        width = self.pool.width
-        rows = self.rows[:, None, None].expand(width, self.pool.kv_heads, self.pool.head_dim)
+        width = self.width
+        rows = self.slot_rows[:, None, None].expand(width, self.pool.kv_heads, self.pool.head_dim)
         heads = self.heads[None, :, None].expand(width, self.pool.kv_heads, self.pool.head_dim)
         cols = self.write_cols[:, None, None].expand(
             width, self.pool.kv_heads, self.pool.head_dim
@@ -181,6 +192,14 @@ class SlotDecodeLayer(CacheLayerMixin):
         values = self.pool.tensor[self.layer_idx, 1]
         keys.index_put_(index, key_states[:, :, 0, :])
         values.index_put_(index, value_states[:, :, 0, :])
+        if self.gather_rows:
+            # Compact batch: hand the model its batch rows in batch order.
+            # Slice to ``kv_len`` before the gather so the copy never touches
+            # the unused tail of each row.
+            return (
+                keys[:, :, : self.kv_len, :].index_select(0, self.slot_rows),
+                values[:, :, : self.kv_len, :].index_select(0, self.slot_rows),
+            )
         return (
             keys[:, :, : self.kv_len, :],
             values[:, :, : self.kv_len, :],
@@ -197,16 +216,21 @@ class SlotDecodeLayer(CacheLayerMixin):
 
 
 class SlotBatchCache(Cache):
-    """The 8-row decode cache view over one :class:`KVPool`."""
+    """The decode cache view over one :class:`KVPool`."""
 
     def __init__(
-        self, pool: KVPool, write_cols: torch.Tensor, kv_len: int
+        self,
+        pool: KVPool,
+        write_cols: torch.Tensor,
+        kv_len: int,
+        rows: torch.Tensor | None = None,
     ) -> None:
         self.pool = pool
         self.write_cols = write_cols
         self.kv_len = int(kv_len)
+        self.rows = rows
         layers = [
-            SlotDecodeLayer(pool, layer_idx, write_cols, self.kv_len)
+            SlotDecodeLayer(pool, layer_idx, write_cols, self.kv_len, rows)
             for layer_idx in range(pool.layers)
         ]
         super().__init__(layers=layers)

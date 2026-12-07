@@ -1,4 +1,4 @@
-# Roadmap: four milestones
+# Roadmap: five milestones
 
 The submission is built one milestone at a time. Each milestone ends with a
 passing check and a pull request. Do not start a milestone before the previous
@@ -18,7 +18,7 @@ Status: complete. The unpack and `AGENTS.md` are in commit `054013d`. The three 
    - Judged paths touched: `README.md`, `submission.py` (unpacked, unchanged).
 
 2. **[parallel] Write `doc/roadmap.md`.**
-   - Content: the four milestones of this plan, their tasks, acceptance criteria, verifying commands and judged paths. Copy section 1 of this plan and keep its order.
+   - Content: the four milestones of the original plan, their tasks, acceptance criteria, verifying commands and judged paths. Copy section 1 of that plan and keep its order.
    - Acceptance: 4 milestone headings; each task has "Acceptance", "Verify" and "Judged paths" lines.
    - Verify: `grep -c '^## Milestone' doc/roadmap.md` prints `4`.
    - Judged paths touched: none.
@@ -144,5 +144,36 @@ live-check runtime are not verified until run on a real Colab T4.
    - Audit checklist: all 5 judged paths exist (`report.pdf` is human-made); `requirements.txt` is installable; `pytest -q` exits 0; validator passes with `--require-t4`; all optimized and ablation tokens equal baseline tokens; guards pass on both public traces; `results/practice.json` came from a T4; no module-level mutable state in `two_clocks/` (test `test_fresh_state.py`); no agent commit touched `report.pdf`.
    - Verify: `python benchmark/validate_results.py results/practice.json --require-t4 --summary && pytest -q && git log --format='%h %an' -- report.pdf`.
    - Judged paths touched: `results/practice.json` (measured by the participant), `README.md`.
+
+## Milestone 5: Pressure-stall mitigation and interview evidence
+
+Status: implementation complete; CPU suite passes (`489 passed, 5 skipped`,
+zero warnings, about 387 s). A participant T4 calibration sample and
+regression run are documented in `doc/DESIGN.md`; the M5 12-step rerun remains
+pending, so the expected Pressure-gap reduction is not measured.
+
+1. **[done] Calibrated safety ladder.** Start at 1.15 and climb through 1.5,
+   2.0 and 4.0 when held-out split B requires it; record ladder and flip
+   evidence. The first epsilon is 2.3 × delta max, above the 2 × delta flip
+   bound. Keep exactness fallback checks.
+2. **[done] Guard scheduling and stickiness.** Keep a request batched through
+   two tier-3 rebuilds; sticky exact starts after the third. Commit tier 1,
+   accepted tier 2, then tier 3; isolate prefill on rebuild and 2+ tier-2
+   steps, with the one-skip anti-starvation rescue only when no rebuild ran.
+3. **[done] Compact active decode.** Use `B = live rows` and an explicit
+   row-to-pool-slot map; keep exact guard paths and trace row/tier counters.
+4. **[done] Document measured T4 diagnosis and live-check evidence.** Record
+   the exactness, Burst and Pressure metrics and counters without claiming
+   M5's effect before its rerun.
+   - Verify docs: `python -m pytest -q tests/test_repo_layout.py`,
+     `grep -c '^### ADR' doc/interview_prep.md` (at least 17),
+     `grep -n '489 passed' doc/*.md`, and confirm `report.pdf` is absent.
+   - Verify M5 effect on T4: requested 12-step rerun is pending; compare
+     Pressure p95 worst gap alongside `guard_tier3_total`,
+     `exact_sticky_requests`, `fallback_rate`, `tier2_total`/`tier3_total`,
+     and rebuild-step prefill records before treating gap reduction as a result.
+
+M5 exit status: documentation and CPU verification complete; the participant
+T4 rerun and remaining T4 acceptance gates stay **not verified**.
 
 ---

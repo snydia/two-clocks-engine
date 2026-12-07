@@ -52,6 +52,10 @@ class ReqState:
     # fallback; the guard reads them instead of recomputing the candidate.
     pending_token: int | None = None
     pending_logits: Any = None
+    # The tier-1 margin of a row that a later pass re-checks at tier 2.  The
+    # guard stores it when tier 2 accepts nothing, so the tier-3 rebuild can
+    # reuse the same measurement.
+    _tier2_margin: float = 0.0
     # Trie nodes this request pinned during prefill (DESIGN C.3 eviction).
     pinned: list[Any] = field(default_factory=list)
 

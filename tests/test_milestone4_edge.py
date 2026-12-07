@@ -911,6 +911,7 @@ EXPECTED_STEP_ORDER = [
     "ablate_prefix_cache",
     "ablate_prefill_policy",
     "live_check",
+    "live_check_ablation",
     "aggregate_extra_ablations",
     "summary",
 ]
