@@ -17,8 +17,9 @@ import argparse
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -114,6 +115,9 @@ def _process_group(
     requests: list[dict],
     device: str,
     records: list[dict],
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    on_record: Callable[[], None] | None = None,
 ) -> None:
     width = pool.width
     oracles = []
@@ -126,6 +130,9 @@ def _process_group(
 
     max_out = max(len(tokens) for tokens, _ in oracles)
     for position in range(1, max_out):
+        # Check the time bound only between positions, never mid-forward.
+        if should_stop is not None and should_stop():
+            break
         rows: list[tuple[int, int, int] | None] = [None] * width
         live: list[int] = []
         for slot, request in enumerate(requests):
@@ -188,6 +195,8 @@ def _process_group(
                     "flip": int(ids.item()) != int(tokens[position]),
                 }
             )
+            if on_record is not None:
+                on_record()
 
 
 def _bucket_stats(records: list[dict], half: str) -> dict[str, dict[str, float]]:
@@ -307,6 +316,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--smoke-cpu", action="store_true", help="use the TinyQwen CPU fixture"
     )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=1800.0,
+        help="hard time bound for the calibration loops, in seconds",
+    )
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=500,
+        help="also print progress when the record count crosses this multiple",
+    )
     args = parser.parse_args(argv)
 
     if not args.smoke_cpu and not torch.cuda.is_available():
@@ -316,15 +337,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.smoke_cpu:
         seeds = _parse_seeds(args.seeds or "0-2")
         min_positions = args.min_positions or 200
-        context = load_tiny(device="cpu")
         label = "TinyQwen"
+        device = "cpu"
         n_requests = 8
     else:
         seeds = _parse_seeds(args.seeds or "0-199")
         min_positions = args.min_positions or 20000
-        context = load_target(device="cuda")
         label = "Qwen2.5-1.5B"
+        device = "cuda"
         n_requests = None
+
+    seeds_repr = f"{seeds[0]}-{seeds[-1]}" if len(seeds) > 1 else str(seeds[0])
+    print(
+        f"[calibrate] start model={label} device={device} seeds={seeds_repr} "
+        f"min_positions={min_positions} max_seconds={args.max_seconds:g}",
+        flush=True,
+    )
+
+    if args.smoke_cpu:
+        context = load_tiny(device="cpu")
+    else:
+        context = load_target(device="cuda")
 
     model = context.target
     device = context.device
@@ -337,19 +370,85 @@ def main(argv: list[str] | None = None) -> int:
         next(model.parameters()).dtype,
     )
 
+    start = time.monotonic()
+    last_progress = {"time": start, "multiple": 0}
+
+    def _progress() -> None:
+        n = len(records)
+        now = time.monotonic()
+        elapsed = now - start
+        multiple = n // args.progress_every if args.progress_every > 0 else 0
+        crossed = multiple > last_progress["multiple"]
+        due = (now - last_progress["time"]) >= 5.0
+        if not (crossed or due):
+            return
+        # Cap the output at five lines per second; retry on the next record.
+        if now - last_progress["time"] < 0.2:
+            return
+        last_progress["time"] = now
+        last_progress["multiple"] = multiple
+        rate = n / elapsed if elapsed > 0 else 0.0
+        remaining = max(min_positions - n, 0)
+        eta = remaining / rate if rate > 0 else 0.0
+        print(
+            f"[calibrate] positions={n} elapsed={elapsed:.1f}s "
+            f"rate={rate:.2f} eta={eta:.1f}s",
+            flush=True,
+        )
+
     records: list[dict] = []
+    allow_stop = False
+    truncated = False
+    stop = False
+
+    def _deadline_reached() -> bool:
+        return (time.monotonic() - start) >= args.max_seconds
+
+    def _should_stop() -> bool:
+        # The first group always finishes so the document is usable.
+        return allow_stop and _deadline_reached()
+
     for seed in seeds:
-        if len(records) >= min_positions:
+        if stop or len(records) >= min_positions:
             break
         for family in ("burst", "pressure"):
             trace = make_trace(seed, family, vocab, n_requests=n_requests)
-            for start in range(0, len(trace), DECODE_WIDTH):
-                group = trace[start : start + DECODE_WIDTH]
-                _process_group(model, pool, group, device, records)
+            for position_start in range(0, len(trace), DECODE_WIDTH):
+                if allow_stop and _deadline_reached():
+                    truncated = True
+                    stop = True
+                    break
+                group = trace[position_start : position_start + DECODE_WIDTH]
+                _process_group(
+                    model,
+                    pool,
+                    group,
+                    device,
+                    records,
+                    should_stop=_should_stop,
+                    on_record=_progress,
+                )
+                allow_stop = True
+                if _deadline_reached():
+                    truncated = True
+                    stop = True
+                    break
                 if len(records) >= min_positions:
                     break
-            if len(records) >= min_positions:
+            if stop or len(records) >= min_positions:
                 break
+        if stop or len(records) >= min_positions:
+            break
+
+    elapsed_s = time.monotonic() - start
+
+    if not records:
+        print(
+            "[calibrate] error: no calibration records were collected",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     safety = 2.0
     eps, report = _evaluate(records, safety)
@@ -369,11 +468,13 @@ def main(argv: list[str] | None = None) -> int:
     document = {
         "environment": env,
         "params": {
-            "seeds": f"{seeds[0]}-{seeds[-1]}" if len(seeds) > 1 else str(seeds[0]),
+            "seeds": seeds_repr,
             "min_positions": int(min_positions),
             "positions": len(records),
             "safety_factor": float(safety),
             "eps_floor": EPS_FLOOR,
+            "elapsed_s": float(elapsed_s),
+            "truncated": bool(truncated),
         },
         "buckets": report["buckets"],
         "checks": report["checks"],
@@ -394,6 +495,15 @@ def main(argv: list[str] | None = None) -> int:
         if table_path.parent and not table_path.parent.exists():
             table_path.parent.mkdir(parents=True, exist_ok=True)
         table_path.write_text(json.dumps(table, indent=2), encoding="utf-8")
+
+    eps1_text = ", ".join(
+        f"{label_}={float(eps['eps1'][label_]):.6g}" for label_ in BUCKET_LABELS
+    )
+    print(
+        f"[calibrate] done positions={len(records)} elapsed_s={elapsed_s:.1f} "
+        f"truncated={truncated} eps1=[{eps1_text}]",
+        flush=True,
+    )
     return 0
 
 

@@ -115,7 +115,7 @@ M3 exit check: `pytest -q` exits 0. T4 gate results are "not verified" until the
 ## Milestone 4: T4 runner, validator, mini-trace, README, audit
 
 Status: implementation complete; participant T4 run and final audit outstanding.
-The full CPU suite is `426 passed, 5 skipped`, zero warnings, about 383 s.
+The full CPU suite is `430 passed, 5 skipped`, zero warnings, about 401 s.
 Probe, calibration, T4 practice results, T4 live check and the under-5-minute
 live-check runtime are not verified until run on a real Colab T4.
 

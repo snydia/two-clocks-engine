@@ -26,6 +26,7 @@ the network, so it is safe on the CPU-only development machine.
 CLI::
 
     python -m benchmark.run_colab_all --all [--out-dir results] [--trials 3]
+        [--calibration-min-positions 20000] [--calibration-max-seconds 1800]
         [--skip-calibration] [--skip-probe] [--install] [--dry-run]
 """
 
@@ -82,6 +83,7 @@ class Step:
     argv: list[str] | None = None
     env: dict[str, str] = field(default_factory=dict)
     note: str = ""
+    banner: str = ""
     action: Callable[[], None] | None = None
 
     def preview(self) -> str:
@@ -150,6 +152,8 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
             )
         )
     if not args.skip_calibration:
+        min_positions = getattr(args, "calibration_min_positions", 20000)
+        max_seconds = getattr(args, "calibration_max_seconds", 1800.0)
         steps.append(
             Step(
                 "calibrate",
@@ -160,7 +164,15 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
                     str(out_dir / "calibration_t4.json"),
                     "--write-table",
                     str(ROOT / "two_clocks" / "margin_table.json"),
+                    "--min-positions",
+                    str(min_positions),
+                    "--max-seconds",
+                    f"{max_seconds:g}",
                 ],
+                banner=(
+                    f"calibration: target {min_positions} "
+                    f"positions, hard cap {max_seconds:g} s"
+                ),
             )
         )
     steps.append(
@@ -243,6 +255,8 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
 
 def run_steps(steps: list[Step], *, dry_run: bool) -> int:
     for index, step in enumerate(steps, start=1):
+        if step.banner:
+            print(step.banner, flush=True)
         if dry_run:
             print(f"[dry-run] {index}. {step.name}: {step.preview()}")
             continue
@@ -507,6 +521,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--skip-calibration", action="store_true")
     parser.add_argument("--skip-probe", action="store_true")
+    parser.add_argument(
+        "--calibration-min-positions",
+        type=int,
+        default=20000,
+        help="target decode positions for margin calibration",
+    )
+    parser.add_argument(
+        "--calibration-max-seconds",
+        type=float,
+        default=1800.0,
+        help="hard time bound for margin calibration, in seconds",
+    )
     parser.add_argument(
         "--install", action="store_true", help="run benchmark/setup_t4.py first"
     )

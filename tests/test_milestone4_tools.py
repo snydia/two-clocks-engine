@@ -774,6 +774,8 @@ def test_colab_runner_dry_run_order() -> None:
     assert "TWO_CLOCKS_ABLATE=prefix_cache" in completed.stdout
     assert "TWO_CLOCKS_ABLATE=prefill_policy" in completed.stdout
     assert "--require-t4 --summary" in completed.stdout
+    assert "--min-positions 20000" in completed.stdout
+    assert "--max-seconds 1800" in completed.stdout
 
 
 def test_colab_runner_skip_flags_remove_exactly_those_steps() -> None:
@@ -807,6 +809,8 @@ def _args(**overrides: object) -> argparse.Namespace:
         "skip_probe": False,
         "skip_calibration": False,
         "install": False,
+        "calibration_min_positions": 20000,
+        "calibration_max_seconds": 1800.0,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -849,6 +853,28 @@ def test_build_steps_skip_flags_affect_only_their_steps() -> None:
     assert skipped == [name for name in COLAB_STEPS if name != "calibrate"]
 
 
+def test_build_steps_propagates_calibration_bounds() -> None:
+    default_step = {
+        step.name: step for step in build_steps(_args())
+    }["calibrate"]
+    argv = default_step.argv
+    assert argv[argv.index("--min-positions") + 1] == "20000"
+    assert argv[argv.index("--max-seconds") + 1] == "1800"
+
+    custom_step = {
+        step.name: step
+        for step in build_steps(
+            _args(calibration_min_positions=50, calibration_max_seconds=5.0)
+        )
+    }["calibrate"]
+    custom_argv = custom_step.argv
+    assert custom_argv[custom_argv.index("--min-positions") + 1] == "50"
+    assert custom_argv[custom_argv.index("--max-seconds") + 1] == "5"
+    assert custom_step.banner == (
+        "calibration: target 50 positions, hard cap 5 s"
+    )
+
+
 def test_run_steps_stops_at_first_failure(capsys) -> None:
     ran: list[str] = []
     steps = [
@@ -874,3 +900,101 @@ def test_run_steps_dry_run_never_executes(capsys) -> None:
     assert captured.out.count("[dry-run]") == 2
     assert "[dry-run] 1. one:" in captured.out
     assert "[dry-run] 2. two:" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# calibrate_margin.py / probe_row_invariance.py progress output
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def calibrate_run(tmp_path_factory) -> tuple[str, dict]:
+    output = tmp_path_factory.mktemp("m4-calibrate") / "calibration.json"
+    completed = _run(
+        [
+            "benchmark/calibrate_margin.py",
+            "--smoke-cpu",
+            "--out",
+            str(output),
+            "--min-positions",
+            "50",
+            "--progress-every",
+            "25",
+            "--max-seconds",
+            "5",
+        ]
+    )
+    assert completed.returncode == 0, (
+        "calibrate --smoke-cpu failed with exit code "
+        f"{completed.returncode}\nstdout:\n{completed.stdout}\n"
+        f"stderr:\n{completed.stderr}"
+    )
+    return completed.stdout, json.loads(output.read_text(encoding="utf-8"))
+
+
+def test_calibrate_smoke_prints_banner_progress_and_summary(
+    calibrate_run: tuple[str, dict],
+) -> None:
+    stdout, document = calibrate_run
+    params = document["params"]
+
+    assert any(
+        line.startswith("[calibrate] start") for line in stdout.splitlines()
+    ), stdout
+    assert params["positions"] >= 1
+    assert params["truncated"] is False
+    assert isinstance(params["elapsed_s"], float)
+
+    progress = [
+        line for line in stdout.splitlines()
+        if line.startswith("[calibrate] positions=")
+    ]
+    assert progress, stdout
+    assert "elapsed=" in progress[0]
+    assert "rate=" in progress[0]
+    assert "eta=" in progress[0]
+
+    assert any(
+        line.startswith("[calibrate] done ") for line in stdout.splitlines()
+    ), stdout
+
+
+def test_calibrate_smoke_max_seconds_zero_still_writes_document(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "calibration_zero.json"
+    completed = _run(
+        [
+            "benchmark/calibrate_margin.py",
+            "--smoke-cpu",
+            "--out",
+            str(output),
+            "--max-seconds",
+            "0",
+        ]
+    )
+    assert completed.returncode == 0, completed.stderr
+    document = json.loads(output.read_text(encoding="utf-8"))
+    assert document["params"]["truncated"] is True
+    assert document["params"]["positions"] >= 1
+    assert document["eps1"]
+
+
+def test_probe_smoke_prints_written_line(tmp_path: Path) -> None:
+    output = tmp_path / "probe.json"
+    completed = _run(
+        [
+            "benchmark/probe_row_invariance.py",
+            "--smoke-cpu",
+            "--out",
+            str(output),
+        ]
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.splitlines()
+    assert any(line.startswith("[probe] start") for line in lines), completed.stdout
+    wrote = [line for line in lines if line.startswith("[probe] wrote ")]
+    assert wrote, completed.stdout
+    assert str(output) in wrote[0]
+    assert "logits_to_keep_bitwise_equal=" in wrote[0]
+    assert "max_abs_diff=" in wrote[0]
