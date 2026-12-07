@@ -925,6 +925,8 @@ def _runner_args(**overrides: Any) -> argparse.Namespace:
         "skip_probe": False,
         "install": False,
         "dry_run": True,
+        "calibration_min_positions": 20000,
+        "calibration_max_seconds": 1800.0,
     }
     options.update(overrides)
     return argparse.Namespace(**options)

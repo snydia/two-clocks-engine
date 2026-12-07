@@ -92,6 +92,11 @@ The M4 user-facing tools are implemented:
   (10) aggregate extra ablations; (11) print the Markdown metrics/score
   summary. Probe and calibration can be explicitly skipped; optional setup is
   prepended with `--install`. `--dry-run` only previews the ordered actions.
+  The calibration step takes `--calibration-min-positions` (default 20000) and
+  `--calibration-max-seconds` (default 1800) and forwards them as
+  `--min-positions` and `--max-seconds`; it prints a start banner, throttled
+  progress lines (`positions`, `elapsed`, `rate`, `eta`) and a final summary,
+  and records `params.elapsed_s` and `params.truncated`.
 
 The file interfaces are in F.2. The command sequence shown to participants in
 the README is `python -m benchmark.run_colab_all --all` for the full pipeline,
@@ -172,7 +177,10 @@ Known gaps:
 - Five CUDA-marked tests were skipped locally because this machine has no GPU.
 - T4 row-invariance, calibration, calibrated epsilon values, latency/makespan,
   TTFT and guard gates are not verified. Run `benchmark/probe_row_invariance.py`
-  and `benchmark/calibrate_margin.py` on the participant's Colab T4.
+  and `benchmark/calibrate_margin.py` on the participant's Colab T4. Calibration
+  is bounded by a hard time cap (default 1800 s) and prints progress, so a T4
+  run reports positions and ETA as it goes; the measured values themselves are
+  still not verified here.
 - The CPU smoke path uses TinyQwen and no tokenizer or network.
 
 ## 0. Ground facts
@@ -917,7 +925,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
 | `benchmark/load_target.py` | M2 — done | `PracticeContext`, pinned target loader, and `load_tiny(seed=0, device="cpu")`. The tiny shape is vocab 128, hidden 32, 1 layer, 2 heads, 1 KV head, and intermediate 64. |
 | `benchmark/run_practice.py` | M2/M3 — done; M4 oracle export implemented, T4 run outstanding | CLI: `--out PATH [--inputs PATH] [--trials N] [--variants LIST] [--workloads LIST] [--oracle-out PATH] [--smoke-cpu] [--telemetry-dir PATH]`; `--oracle-out` writes `{workload: {request_id: token_ids}}`. Baseline uses the reference factory; optimized and ablation use `two_clocks.engine.make_engine`. |
 | `benchmark/validate_results.py` | M4 — implemented, T4 run outstanding | `validate(doc, inputs=None, *, require_t4=False, oracle=None) -> list[str]`; `summarize(doc, inputs=None) -> str`; CLI: `PATH [--inputs PATH] [--oracle PATH] [--require-t4] [--summary]`; exit 1 on validation errors. Checks exact schema, baseline/oracle parity, 90 s deadline and 125% guards; CPU smoke skips guard enforcement and score reporting. |
-| `benchmark/calibrate_margin.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--smoke-cpu`. Procedure B.5. |
+| `benchmark/calibrate_margin.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--max-seconds 1800`, `--progress-every 500`, `--smoke-cpu`. Procedure B.5; prints progress and records `elapsed_s`/`truncated`. |
 | `benchmark/probe_row_invariance.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
 | `benchmark/live_check.py` / `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 — implemented, T4 run outstanding | `live_check.py` CLI: `--variant optimized|ablation`, `--config PATH`, `--out PATH`, `--smoke-cpu`, `--inputs PATH`; `mini_trace.py` is its alias. Runs both parts after warmup, checks exactness against the oracle, and prints per-request timing rows, commit timeline and counters. |
 | `benchmark/run_colab_all.py` / `benchmark/t4_experiment.py` | M4 — implemented, T4 run outstanding | `run_colab_all.py` CLI: `--all [--out-dir results] [--trials 3] [--skip-calibration] [--skip-probe] [--install] [--dry-run]`; `t4_experiment.py` is its alias. Runs the 11-step pipeline described in the M4 as-built section. |
@@ -1133,7 +1141,7 @@ it on a T4.
 
 ## Milestone 4 verification
 
-- Full CPU suite: `426 passed, 5 skipped`, zero warnings, about 383 s. The
+- Full CPU suite: `430 passed, 5 skipped`, zero warnings, about 401 s. The
   skipped tests are CUDA-gated; this is not a T4 run.
 - M4 implementation is present in the validator, live check and end-to-end
   runner. The independent oracle export is available as

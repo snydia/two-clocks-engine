@@ -176,19 +176,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.smoke_cpu:
+        label, device = "TinyQwen", "cpu"
         context = load_tiny(device="cpu")
-        document = probe(context.target, "TinyQwen", "cpu")
     else:
         if not torch.cuda.is_available():
             print(CUDA_REQUIRED)
             return 2
+        label, device = "Qwen2.5-1.5B", "cuda"
         context = load_target(device="cuda")
-        document = probe(context.target, "Qwen2.5-1.5B", "cuda")
+
+    print(f"[probe] start model={label} device={device}", flush=True)
+    document = probe(context.target, label, device)
 
     path = Path(args.out)
     if path.parent and not path.parent.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    keep = document["logits_to_keep"]
+    print(
+        f"[probe] wrote {path} model={document['model']} "
+        f"sdpa={document['sdpa_backend']} "
+        f"logits_to_keep_bitwise_equal={keep['bitwise_equal']} "
+        f"max_abs_diff={keep['max_abs_diff']}",
+        flush=True,
+    )
     return 0
 
 

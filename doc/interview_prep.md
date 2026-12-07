@@ -318,7 +318,7 @@ are not verified.
 
 They were skipped because this machine has no GPU; a skip is not GPU evidence.
 Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the M3 local result
-was `230 passed, 5 skipped` and the current M4 full suite is `426 passed,
+was `230 passed, 5 skipped` and the current M4 full suite is `430 passed,
 5 skipped`, so T4 row invariance and T4 gates remain unverified.
 
 ### 15. What is measured for prefix reuse and exactness overall?
