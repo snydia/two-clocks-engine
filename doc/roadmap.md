@@ -147,7 +147,7 @@ live-check runtime are not verified until run on a real Colab T4.
 
 ## Milestone 5: Pressure-stall mitigation and interview evidence
 
-Status: implementation complete; CPU suite passes (`489 passed, 5 skipped`,
+Status: implementation complete; the M5 handoff recorded `489 passed, 5 skipped`,
 zero warnings, about 387 s). A participant T4 calibration sample and
 regression run are documented in `doc/DESIGN.md`; the M5 12-step rerun remains
 pending, so the expected Pressure-gap reduction is not measured.
@@ -156,9 +156,9 @@ pending, so the expected Pressure-gap reduction is not measured.
    2.0 and 4.0 when held-out split B requires it; record ladder and flip
    evidence. The first epsilon is 2.3 × delta max, above the 2 × delta flip
    bound. Keep exactness fallback checks.
-2. **[done] Guard scheduling and stickiness.** Keep a request batched through
-   two tier-3 rebuilds; sticky exact starts after the third. Commit tier 1,
-   accepted tier 2, then tier 3; isolate prefill on rebuild and 2+ tier-2
+2. **[done] Guard scheduling and stickiness (M5 behavior; superseded by M6).**
+   The prior implementation used a three-rebuild sticky threshold. Commit tier
+   1, accepted tier 2, then tier 3; isolate prefill on rebuild and 2+ tier-2
    steps, with the one-skip anti-starvation rescue only when no rebuild ran.
 3. **[done] Compact active decode.** Use `B = live rows` and an explicit
    row-to-pool-slot map; keep exact guard paths and trace row/tier counters.
@@ -167,7 +167,8 @@ pending, so the expected Pressure-gap reduction is not measured.
    M5's effect before its rerun.
    - Verify docs: `python -m pytest -q tests/test_repo_layout.py`,
      `grep -c '^### ADR' doc/interview_prep.md` (at least 17),
-     `grep -n '489 passed' doc/*.md`, and confirm `report.pdf` is absent.
+     `grep -n '491 passed, 5 skipped' doc/*.md`, and confirm
+     `report.pdf` is absent.
    - Verify M5 effect on T4: requested 12-step rerun is pending; compare
      Pressure p95 worst gap alongside `guard_tier3_total`,
      `exact_sticky_requests`, `fallback_rate`, `tier2_total`/`tier3_total`,
@@ -175,5 +176,42 @@ pending, so the expected Pressure-gap reduction is not measured.
 
 M5 exit status: documentation and CPU verification complete; the participant
 T4 rerun and remaining T4 acceptance gates stay **not verified**.
+
+## Milestone 6: Bound pressure-stall replay work
+
+Status: implementation complete; collection finds 496 tests (491 CPU tests and
+5 CUDA-gated skips). The full CPU run reports `491 passed, 5 skipped in
+404.15s`, zero warnings. M6 has not been measured on T4. The participant rerun
+is required before treating the predicted Pressure p95 worst gap of roughly
+`330–500 ms` as an outcome.
+
+1. **[done] Demote after the first rebuild by default.** Set
+   `tier3_sticky_after=1` in `EngineConfig` and `Guard.__init__`, so a request
+   with a rebuild moves to exact sticky decode instead of paying for a second
+   stall-prone rebuild. This trades earlier B=1 operation for fewer repeated
+   tier-3 stalls.
+2. **[done] Cap drift before replay.** Add `tier3_replay_cap=4` (`0` disables).
+   At `d >= 4`, pass 1 skips the tier-1 shortcut and pass 2a still counts the
+   tier-2 check but then replays the row exactly, so the stalled row cannot
+   grow to a much longer replay distance.
+3. **[done] Add edge coverage.** Tests cover the one-rebuild default, forced
+   early rebuild and per-stall replay bound; existing ladder cases pin the old
+   threshold explicitly where they test that policy.
+4. **[done] Record evidence and hypothesis.** The measured T4 M5 run had exact
+   fraction `1.000` on every workload/variant, but Pressure p95 worst gap rose
+   `375.5 -> 1053.8 ms`; a trace attributed `3260.4 ms` guard time to nine
+   tier-3 steps. M6 is expected to reduce repeated/long rebuilds; predicted
+   worst gap is roughly `330–500 ms`, unverified until participant rerun on T4.
+   - Verify locally: `python -m pytest -q tests/test_repo_layout.py` passes;
+     `python -m pytest -q --collect-only | tail -1` reports 496 tests collected,
+     and the full suite reports `491 passed, 5 skipped`.
+   - T4 verification: rerun `python -m benchmark.run_colab_all --all` on T4;
+     compare exactness, Pressure p95 worst gap, `guard_tier3_forwards`,
+     `guard_tier3_total`, `exact_sticky_requests`, per-step `d`, and
+     `step_wall_ms`. Every T4 gate not measured in that rerun remains **not
+     verified**.
+
+M6 exit status: implementation and documentation complete; the participant T4
+rerun and all unmeasured T4 acceptance gates remain **not verified**.
 
 ---

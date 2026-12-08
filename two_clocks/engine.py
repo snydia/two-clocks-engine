@@ -464,11 +464,15 @@ class TwoClocksEngine:
 
             # Pass 1 (DESIGN A.2 step 6): commit every row whose margin clears
             # ``eps1(d)``, in slot order, before any fallback forward runs.
+            # A row that drifted further than ``tier3_replay_cap`` positions
+            # skips this shortcut so the exact replay stays bounded.
+            replay_cap = int(self.cfg.tier3_replay_cap)
             guarded: list[tuple[int, int, ReqState, int, float, int]] = []
             for row_index, slot, req, candidate, margin, d in checked:
                 if (
                     not self.cfg.paranoid
                     and margin >= self.table.eps_tier1(d)
+                    and (replay_cap <= 0 or d < replay_cap)
                 ):
                     self.telemetry.record_margin(d, margin)
                     self._commit(
@@ -490,7 +494,9 @@ class TwoClocksEngine:
                 req.pending_logits = None
                 fallback_ran = True
                 tier2_count += 1
-                if accepted:
+                # A row that drifted further than the cap is replayed exactly
+                # even when tier 2 would accept it, so one stall stays bounded.
+                if accepted and not (replay_cap > 0 and d >= replay_cap):
                     fallbacks.append(
                         {
                             "rid": req.rid,

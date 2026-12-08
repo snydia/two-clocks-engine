@@ -90,7 +90,7 @@ class Guard:
         table: MarginTable,
         telemetry: Telemetry,
         paranoid: bool,
-        sticky_after: int = 3,
+        sticky_after: int = 1,
     ) -> None:
         self.model = model
         self.pool = pool

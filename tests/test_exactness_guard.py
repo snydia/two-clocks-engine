@@ -160,7 +160,9 @@ def test_small_margin_at_drift_gt_zero_escalates_to_tier_three(
         drift_config, rule, batch_delta=BATCH_DELTA, kv_drift=KV_DRIFT
     )
     prompt = [(index * 7) % VOCAB for index in range(prompt_len)]
-    config = make_trace_config(tmp_path, "tier3")
+    # This ladder test predates the one-rebuild default; keep three so it
+    # still measures the tier-2 then tier-3 escalation.
+    config = make_trace_config(tmp_path, "tier3", tier3_sticky_after=3)
     spy, snapshot, trace_rows = run_guard_case(
         model, prompt, 4, tmp_path, config=config
     )
@@ -188,7 +190,7 @@ def test_two_rebuilds_do_not_enter_sticky_exact_mode(drift_config, tmp_path) -> 
         drift_config, rule, batch_delta=BATCH_DELTA, kv_drift=KV_DRIFT
     )
     prompt = [(index * 7) % VOCAB for index in range(prompt_len)]
-    config = make_trace_config(tmp_path, "two_rebuilds")
+    config = make_trace_config(tmp_path, "two_rebuilds", tier3_sticky_after=3)
     spy, snapshot, trace_rows = run_guard_case(
         model, prompt, 6, tmp_path, config=config
     )
@@ -215,7 +217,7 @@ def test_three_rebuilds_enter_sticky_exact_mode(drift_config, tmp_path) -> None:
         drift_config, rule, batch_delta=BATCH_DELTA, kv_drift=KV_DRIFT
     )
     prompt = [(index * 7) % VOCAB for index in range(prompt_len)]
-    config = make_trace_config(tmp_path, "sticky")
+    config = make_trace_config(tmp_path, "sticky", tier3_sticky_after=3)
     spy, snapshot, trace_rows = run_guard_case(
         model, prompt, 8, tmp_path, config=config
     )
