@@ -1,9 +1,10 @@
 # Live walkthrough
 
 Use the seven beats in order. Each beat takes about 40 seconds, for 4:40 total;
-leave 20 seconds for a final question. Milestone 3 is implemented and verified
-on CPU, and the M4 tools are implemented. T4 calibration and performance gates
-are not verified. Do not present the TinyQwen smoke as a T4 latency result.
+leave 20 seconds for a final question. M5 is implemented and the CPU suite
+passes. The participant's T4 calibration and regression observations are
+measured, but the M5 12-step rerun and full T4 gates remain unverified. Do not
+present the TinyQwen smoke as a T4 latency result.
 
 ## Beat 1 — Problem and the two clocks (0:00–0:40) — Show today
 
@@ -29,36 +30,41 @@ six workload/variant rows. These CPU numbers do not verify T4 behavior.
 ## Beat 3 — Batched-decode path (1:20–2:00) — Show today
 
 Open `two_clocks/kv_pool.py`, `build_decode_inputs` and `SlotBatchCache`, then
-`two_clocks/engine.py`, `TwoClocksEngine.step`. A live row writes column
+`two_clocks/engine.py`, `TwoClocksEngine.step`. The default batch width `B` is
+the number of live decode rows, and `slot_rows` maps compact batch rows to pool
+slots. A live row writes column
 `P + c - 1`, has valid length `P + c`, and masks every column at or beyond that
-length. Idle rows write scratch column 832 and attend column 0. Each step uses
-one fixed-width-eight decode forward; the engine commits safe rows in a first
-pass, then handles guard rows in a second pass. Quote `decode_forwards_per_step`
-and `decode_batch_rows_hist`. `tests/test_kv_pool.py` compares the batch to B=1;
-TinyQwen's measured max abs difference was `1.49e-07`.
+length. Fixed-width idle rows write scratch column 832 and attend column 0.
+Compare trace `decode_rows` with the padded width 8, then inspect the per-step
+`tier2_total`, `tier3_total`, and `prefill` fields. `tests/test_compact_decode.py`
+covers the row-to-slot scatter/gather mapping; the existing TinyQwen batch vs
+B=1 max absolute difference was `1.49e-07`.
 
 ## Beat 4 — Margin guard and KV drift (2:00–2:40) — Show today
 
-Open `two_clocks/guard.py`, `Guard.resolve`, and `two_clocks/margin_table.json`.
-Tier 1 accepts a row when `m1 >= eps1(d)`. Tier 2 rebuilds B=1 from current
-pool KV. At `d == 0` that KV is oracle-exact, so identical token, prefix and
-B=1 call shape make the tier-2 argmax exact; at `d > 0`, it needs `eps2(d)` or
-an exact tier-3 rebuild. Two rebuilds make a request sticky exact. The current
-table is uncalibrated (`eps1 = 1.0`); quote `fallback_rate` and
-`guard_tier3_total`, not a T4 safety claim. A paranoid drifting trace measured
-`flips_outside_band = 0` and five tier-2 rows. T4 calibration remains to be
-run.
+Open `two_clocks/guard.py`, `Guard.resolve_tier2`, and
+`two_clocks/margin_table.json`. The calibration ladder starts at 1.15, then
+tries 1.5, 2.0 and 4.0 if split B requires it; the first epsilon is 2.3 times
+the measured delta maximum, above the 2-times flip bound. Tier 1 accepts a row
+when `m1 >= eps1(d)`. Tier 2 runs B=1 from current pool KV. At `d == 0` that
+KV is oracle-exact, so identical token, prefix and B=1 call shape make the
+tier-2 argmax exact; at `d > 0`, it needs `eps2(d)` or an exact tier-3 rebuild.
+Three rebuilds make a request sticky exact. The participant's T4 sample had
+`flips_outside_band_B = 0`; live-check counters were `fallback_rate = 0.219`
+(Pressure) / `0.304` (Burst), `guard_tier3_total = 8`, and
+`exact_sticky_requests = 4`. The checked-in table is still uncalibrated
+(`eps1 = 1.0`); distinguish it from the participant's measured table.
 
 ## Beat 5 — Prefill scheduling (2:40–3:20) — Show today
 
-Open `two_clocks/scheduler.py`, `PrefillScheduler.pick` and `prefill_budget`,
-plus `two_clocks/engine.py`. SRPF uses
-`remaining_chunks - age_ms / 300`; the budget is computed from the number of
-requests still in `Phase.DECODE` after decode, whether fallback ran, and whether
-the prior budget was skipped. A busy step generally admits one chunk; a
-fallback can suppress it, with the skip streak bounded. Idle steps may process
-two chunks. Quote `prefill_chunks_per_step_hist`, `prefill_chunk_tokens_hist`,
-and the measured `max_queue_len = 16` on the designed trace.
+Open `two_clocks/scheduler.py`, `prefill_budget`, plus the three-pass path in
+`two_clocks/engine.py`. SRPF uses `remaining_chunks - age_ms / 300`. A tier-3
+rebuild or two-or-more tier-2 forwards isolates prefill; the one-skip rescue
+prevents recurring tier-2-only skips from starving prefill, but never adds a
+chunk to a rebuild step. Show a rebuild step where `prefill == []`, then point
+to `tier2_total`/`tier3_total`. The measured T4 Pressure wall was `10.03 s`
+over `53` steps, while the gap regression was `885.8 ms` vs `400.0 ms`; the
+pending M5 rerun tests whether isolation improves this tail.
 
 ## Beat 6 — Prefix reuse (3:20–4:00) — Show today
 
@@ -82,8 +88,12 @@ the uncalibrated `eps1 = 1.0`; optimized is consequently slower than baseline.
 That is an intentionally conservative tiny-model artifact, not a T4 latency
 claim. The 24-request, 768-token-prompt, 64-output smoke took 3.76 s optimized
 and 2.22 s ablation on CPU. T4 row-invariance, calibrated epsilons, latency,
-TTFT and guard gates are not verified. Run the documented probes on Colab T4
-before making GPU claims.
+TTFT and full guard gates are not verified. The participant's T4 sample was
+exact (`1.000` across variants), with Burst p95 TTFT `8448.7 -> 4217.3 ms`
+and makespan `62.4%` of baseline. Pressure p95 worst gap regressed
+`400.0 -> 885.8 ms` (`4.52/20`) even though makespan was `91.3%` of baseline,
+p95 TTFT was `11756.8` vs `12589.8 ms`, and guards passed. The 12-step M5
+rerun is pending; do not claim M5 fixed the gap.
 
 # Architecture decision records
 
@@ -91,29 +101,29 @@ These ADRs record implemented choices. The exactness, scheduling and
 measurement evidence is CPU evidence unless marked otherwise. The current
 margin table is not calibrated for the judged T4.
 
-### ADR 1 — Batch decode, not prefill
+### ADR 1 — Compact batch decode, not prefill
 
 - **Context:** Decode can share weight reads; prefill call shape must match the oracle.
-- **Decision:** One fixed-width-eight batch for decode, one request per prefill forward.
-- **Alternatives rejected:** Mix prefill with decode; compact to only live rows.
-- **Consequence:** A fixed shape simplifies the batch; the margin guard handles numerical differences.
-- **Proof:** `two_clocks/kv_pool.py`, `SlotBatchCache.update`; `decode_forwards_per_step`, `decode_batch_rows_hist`; batch-vs-B=1 max abs difference `1.49e-07` on TinyQwen.
+- **Decision:** Compact the batch to live decode rows (`B = live rows`), map rows to pool slots, and keep one request per prefill forward.
+- **Alternatives rejected:** Keep width 8 with idle rows; mix prefill with decode.
+- **Consequence:** Compact gathering/scattering avoids idle-row model work; the margin guard handles numerical differences from the active batch shape.
+- **Proof:** `two_clocks/kv_pool.py`, `SlotBatchCache.update`; `decode_rows`, `decode_batch_rows_hist`; batch-vs-B=1 max abs difference `1.49e-07` on TinyQwen. The motivating T4 symptom was Pressure p95 gap `885.8 ms` vs `400.0 ms`; counters localize the primary cause to rebuilds, so the compact-width benefit remains a hypothesis.
 
 ### ADR 2 — Guard the batch in three tiers
 
 - **Context:** A B=1 retry can still read KV drift written by earlier batched steps.
-- **Decision:** Tier 1 margin accept, tier 2 B=1 on current KV, tier 3 exact rebuild; sticky exact after two rebuilds.
+- **Decision:** Tier 1 margin accept, tier 2 B=1 on current KV, tier 3 exact rebuild; sticky exact after three rebuilds.
 - **Alternatives rejected:** A single B=1 retry; always decode every request B=1.
 - **Consequence:** Tier 2 is provably exact at `d == 0`; at `d > 0` use epsilon or rebuild.
-- **Proof:** `two_clocks/guard.py`, `Guard.resolve`; `guard_rows_checked`, `fallback_rate`, `guard_tier3_total`, `guard_tier3_forwards`, `flips_outside_band`. Margin table remains uncalibrated.
+- **Proof:** `two_clocks/guard.py`, `Guard.resolve_tier2`/`resolve_tier3`; `guard_rows_checked`, `fallback_rate`, `guard_tier3_total`, `guard_tier3_forwards`, `flips_outside_band`. The participant T4 sample reported `guard_tier3_total = 8`; full T4 gates remain unverified.
 
 ### ADR 3 — Schedule exact prefill with SRPF and aging
 
 - **Context:** Long prompts can delay short prompts, but more work in a busy step can widen stream gaps.
-- **Decision:** `remaining_chunks - age_ms / 300`, with budget from `prefill_budget(n_decoders, fallback_ran, skipped_last)`.
+- **Decision:** `remaining_chunks - age_ms / 300`, with prefill isolated on tier-3 rebuilds and two-or-more tier-2 rows; one-skip rescue prevents starvation.
 - **Alternatives rejected:** FIFO-only prefill selection; two chunks on every busy step.
-- **Consequence:** Decode passes run before the prefill budget; a fallback can suppress a chunk and a skipped budget cannot recur indefinitely.
-- **Proof:** `two_clocks/scheduler.py`; `prefill_chunks_per_step_hist`, `prefill_chunk_tokens_hist`, `max_queue_len`, `test_scheduler.py`.
+- **Consequence:** Three commit passes finish tier-1/tier-2 rows before rebuilds; a rebuild step has `prefill == []`, and the skip rescue never overrides it.
+- **Proof:** `two_clocks/scheduler.py`, `prefill_budget`; step trace `tier2_total`, `tier3_total`, `prefill`; participant T4 Pressure wall `10.03 s` across `53` steps and p95 gap `885.8 ms` vs `400.0 ms` motivated the change.
 
 ### ADR 4 — Key prefix cache by exact chunk tuples
 
@@ -163,13 +173,13 @@ margin table is not calibrated for the judged T4.
 - **Consequence:** Cache handling and tie behavior have one implementation.
 - **Proof:** `two_clocks/exact_call.py`, `two_clocks/greedy.py`; `exact_fraction = 1.000`, `tests/test_oracle.py`, `tests/test_greedy.py`.
 
-### ADR 10 — Two-pass decode commits
+### ADR 10 — Three-pass decode commits
 
 - **Context:** Guard fallbacks can require extra B=1 work; safe batch rows should commit first.
-- **Decision:** First pass commits every tier-1 row in slot order; second pass resolves the remaining rows in slot order.
+- **Decision:** Commit tier-1 rows, then resolve and commit accepted tier-2 rows, then rebuild tier-3 rows.
 - **Alternatives rejected:** Resolve each row fully before considering the next; run guard rows before safe batch commits.
-- **Consequence:** Commit ordering is explicit and matches the design's batch-then-fallback phases.
-- **Proof:** `two_clocks/engine.py`, decode commit passes; `max_commits_per_request_per_step = 2` on the designed trace; `tests/test_engine_ordering.py`.
+- **Consequence:** Ready tokens do not wait behind tier-3 rebuild work.
+- **Proof:** `two_clocks/engine.py`, decode commit passes; `tier2_total`, `tier3_total`, and `prefill == []` on rebuild steps. The measured T4 Pressure symptom was `885.8 ms` p95 worst gap vs `400.0 ms`, with 8 tier-3 rebuilds.
 
 ### ADR 11 — Flush trace only at replay completion
 
@@ -195,11 +205,43 @@ margin table is not calibrated for the judged T4.
 - **Consequence:** The validator is a separate post-run gate, and its summary is computed from stored trials. The CPU smoke reports no score and no guard verdict; it remains useful for schema and exactness checks.
 - **Proof:** `benchmark/validate_results.py`; `exact_fraction`, 90 s deadline, 125% makespan/TTFT guards, and `--require-t4` environment checks. A real T4 JSON has not yet been validated.
 
+### ADR 14 — Start at 1.15 and climb only on held-out evidence
+
+- **Context:** The participant's T4 calibration at safety `2.0` yielded `eps1 = 0.25–0.406` and the live check still showed `fallback_rate = 0.219` in Pressure and `0.304` in Burst.
+- **Decision:** Start at safety `1.15` (`2.3 × delta_max`, above the theoretical `2 × delta_max` flip bound), then climb `1.5 -> 2.0 -> 4.0` only while split B shows an out-of-band flip or a heavy tail. Keep the guard and B-side zero-flip requirement.
+- **Alternatives rejected:** Keep `2.0` as the unconditional start, which preserves the higher fallback burden; drop the guard, which would permit unverified batched flips to commit.
+- **Consequence:** Lower epsilon is only accepted with held-out evidence; this does not make a calibration sample a guarantee for hidden shapes. The M5 latency effect has not been measured.
+- **Proof:** `benchmark/calibrate_margin.py`, `_calibrate_ladder`; `safety_ladder`, `flips_outside_band_B`, and `fallback_rate`. The measured sample covered `20,227` positions with zero B flips.
+
+### ADR 15 — Delay sticky demotion until rebuilds persist
+
+- **Context:** T4 Pressure had `guard_tier3_total = 8`, `exact_sticky_requests = 4`, and a p95 worst gap of `885.8 ms` versus `400.0 ms` baseline.
+- **Decision:** Let a successful clean rebuild restore exact KV and return the request to batching; only enter permanent sticky-exact mode after the third tier-3 rebuild.
+- **Alternatives rejected:** Demote permanently after the first clean rebuild, which can strand a recovered request in B=1; keep rebuilding indefinitely, which repeats expensive tier-3 work.
+- **Consequence:** The first two rebuilds heal history without an immediate permanent mode change; repeated rebuild evidence still triggers exact decoding. Sticky mode itself remains exact and persistent.
+- **Proof:** `two_clocks/guard.py`, `_tier3`; `tier3_count`, `exact_sticky_requests`, `guard_tier3_total`, and the measured Pressure gap `885.8 ms`. The post-change T4 gap is not measured.
+
+### ADR 16 — Three-pass commits and prefill isolation
+
+- **Context:** The T4 live check spent `10.03 s` over `53` Pressure steps and recorded 8 tier-3 rebuilds; the workload's p95 worst gap regressed to `885.8 ms` from `400.0 ms`.
+- **Decision:** Commit tier-1 rows, then all accepted tier-2 rows, then run tier-3 rebuilds. Isolate prefill on a rebuild step and whenever at least two tier-2 forwards ran; retain the one-skip anti-starvation rescue only on a non-rebuild step.
+- **Alternatives rejected:** Resolve each row fully before moving to the next, allowing early rebuilds to delay later ready rows; always run prefill, allowing chunk work to extend rebuild steps.
+- **Consequence:** Ready tier-1/tier-2 tokens are emitted before rebuilds, and any rebuild step records `prefill == []`; repeated tier-2 skips cannot starve prefill.
+- **Proof:** `two_clocks/engine.py`, commit passes and prefill budget; `two_clocks/scheduler.py`, `prefill_budget`; step fields `tier2_total`, `tier3_total`, `prefill`, and `step_wall_ms`.
+
+### ADR 17 — Compact active batching with explicit slot ownership
+
+- **Context:** T4 Pressure p95 worst gap was `885.8 ms` versus `400.0 ms` baseline, while makespan was `91.3%` of baseline; the diagnosis localized the main tail cost to tier-3/sticky work, not throughput.
+- **Decision:** Use batch width `B = live rows` and map each batch row to its `KVPool` slot. Treat reduced idle-row work as a secondary efficiency hypothesis, not as the proven cause of the gap.
+- **Alternatives rejected:** Keep width 8 and do model work for idle rows; decode every request at B=1 and give up shared weight reads.
+- **Consequence:** KV writes scatter to the correct slot and reads gather in batch order; margins still guard every batched candidate, and the compact path does not claim a measured T4 speedup.
+- **Proof:** `two_clocks/kv_pool.py`, `SlotDecodeLayer.update`; `decode_rows` versus padded width 8, `decode_batch_rows_hist`, and exact-token parity in `tests/test_compact_decode.py`.
+
 # 5-minute live technical check walkthrough
 
-This is a screen-share script, not a result claim. Run it with the judges from
-the repository root and a ready Colab T4 runtime. The T4 runtime and the
-under-5-minute completion gate have not yet been verified. If CUDA/T4 is
+This is a screen-share script, not an official-suite result claim. Run it with
+the judges from the repository root and a ready Colab T4 runtime. The full
+under-5-minute gate remains unverified. If CUDA/T4 is
 unavailable, use the CPU-only fallback and explicitly label its evidence as a
 TinyQwen smoke rather than a T4 measurement.
 
@@ -208,17 +250,17 @@ TinyQwen smoke rather than a T4 measurement.
 | 0:00–0:20 | Start `python benchmark/live_check.py --out results/mini_trace.json`. If no T4 is available, instead run `python benchmark/live_check.py --smoke-cpu --out /var/tmp/mini_trace_cpu.json` and state that it is not T4 evidence. | The fixed mini-trace command; the fallback runs synthetic TinyQwen inputs and does not use CUDA/tokenizer/network. |
 | 0:20–1:50 | When the run prints, show the burst and pressure per-request table. Point to `scheduled_ms`, `first_commit`, `ttft_ms`, `max_gap_ms`, token count and `exact`. | One row per request, with `exact: yes` for every selected request. Do not call the mini-trace a hidden-suite latency score. |
 | 1:50–2:35 | Show the commit timeline for each request and identify the first fourth-token commit of a steady stream as the Pressure trigger; point out the long prompts scheduled at trigger + 0 ms. | Timestamped commits and release behavior in the trace; `benchmark/replay.py` defines the trigger rule. |
-| 2:35–3:35 | Open `two_clocks/engine.py` at the batched decode path. Explain that active rows share one width-8 decode forward, then safe rows commit before guarded rows. | Open `results/mini_trace.json`'s `counters` object for `decode_batch_rows_hist` and `prefill_chunk_tokens_hist` (the terminal telemetry list is a subset); `decode_forwards_per_step` records forward count. |
-| 3:35–4:35 | Open `two_clocks/guard.py` at `Guard.resolve`, then `two_clocks/margin_table.json`. Explain the `m1 >= eps1(d)` decision, the tier-2 fallback and tier-3 rebuild; state whether the checked-in table is calibrated. | `fallback_rate` and `guard_tier3_total` quantify guarded work/rebuilds; `prefix_saved_tokens` (or `prefix_full_hits`) can show the repeated-prompt cache effect. The current T4 calibration is not verified. |
+| 2:35–3:35 | Open `two_clocks/engine.py` at compact decode. Explain `B = live rows`, how `slot_rows` maps batch rows to pool slots, and how the engine commits tier 1, then tier 2, then tier 3. | Compare per-step `decode_rows` with padded width 8. Point to `tier2_total` and `tier3_total`; `decode_batch_rows_hist` and `decode_forwards_per_step` summarize row/forward counts. |
+| 3:35–4:35 | Open `two_clocks/guard.py` and `two_clocks/scheduler.py`. Show a step with a tier-3 rebuild and verify its `prefill == []`; explain the one-skip rescue does not override rebuild isolation. | Show trace `tier2_total`, `tier3_total`, `prefill`; then show `fallback_rate`, `guard_tier3_total`, and `exact_sticky_requests` in the counters. The measured T4 sample had fallback rates 0.219/0.304, 8 tier-3 rebuilds and 4 sticky requests. |
 | 4:35–5:00 | Close on the final exactness line and say what the evidence establishes: selected requests match the independent oracle; measured latency only applies to this trace and runtime. | `all requests exact: yes`, saved `exact: true`, and wall time. On CPU fallback, explicitly say the score is not reported and T4 gates remain unverified. |
 
-The two code decisions to walk through are batched decode in
-`two_clocks/engine.py` and margin-based fallback in `two_clocks/guard.py` with
-the table in `two_clocks/margin_table.json`. The counters for the first are
-`decode_batch_rows_hist` and `decode_forwards_per_step`; for the second they
-are `fallback_rate` and `guard_tier3_total`. `prefix_saved_tokens`/
-`prefix_full_hits` and `prefill_chunk_tokens_hist` are useful additional
-evidence if a judge asks about prefix reuse or prefill scheduling.
+The code decisions to walk through are compact decode in
+`two_clocks/engine.py` and guard/scheduler ordering in `two_clocks/guard.py`
+and `two_clocks/scheduler.py`. Show `decode_rows` vs width 8, the
+`tier2_total`/`tier3_total` and `prefill == []` per-step trace fields, and the
+aggregate `exact_sticky_requests`, `guard_tier3_total`, and `fallback_rate`.
+`prefix_saved_tokens`/`prefix_full_hits` remain useful if asked about prefix
+reuse.
 
 # Likely judge questions
 
@@ -317,9 +359,9 @@ are not verified.
 ### 14. Why aren't the five CUDA tests a passing result?
 
 They were skipped because this machine has no GPU; a skip is not GPU evidence.
-Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the M3 local result
-was `230 passed, 5 skipped` and the current M4 full suite is `430 passed,
-5 skipped`, so T4 row invariance and T4 gates remain unverified.
+Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the current CPU suite
+is `489 passed, 5 skipped`. The skips are CUDA-gated, so the CPU pass does not
+verify T4 row invariance or the M5 T4 rerun.
 
 ### 15. What is measured for prefix reuse and exactness overall?
 
@@ -368,6 +410,45 @@ compared, and an inexact request makes the command fail. Open
 `benchmark/live_check.py`; cite the per-request `exact: yes` rows and the final
 `all requests exact: yes` metric. It is mini-trace correctness evidence, not a
 private-suite or latency-score substitute.
+
+### 21. Why is 1.15 safe when the theoretical bound is `2 × delta_max`?
+
+The threshold is `2 × 1.15 × delta_max = 2.3 × delta_max`, still above the
+`2 × delta_max` flip bound if the measured delta maximum covers the run. The
+factor is an empirical calibration choice, not a distribution-free guarantee;
+the held-out B split must have zero flips outside the band, otherwise the
+ladder climbs. Open `benchmark/calibrate_margin.py`; show
+`flips_outside_band_B = 0` on the measured 20,227-position sample and the
+recorded `safety_ladder`.
+
+### 22. What stops a rebuild from blocking other streams?
+
+The engine commits all tier-1 rows, then all accepted tier-2 rows, before it
+starts any tier-3 rebuild, and suppresses prefill on a tier-3 step. Open
+`two_clocks/engine.py` and `two_clocks/scheduler.py`; show a trace step with
+`tier3_total > 0` and `prefill == []`, plus `tier2_total`/`tier3_total` and
+`step_wall_ms`. The observed T4 symptom was 8 tier-3 rebuilds and an
+885.8 ms Pressure p95 gap, versus 400.0 ms baseline.
+
+### 23. Why does compact batching not break exactness?
+
+Each compact row maps to its original pool slot through `slot_rows`; `write_cols`
+and the logits-to-request reference use batch order, while KV scatters/gathers
+through that map. Every batched candidate still needs the margin guard; tier 2
+and tier 3 remain oracle-shaped. Open `two_clocks/kv_pool.py` and
+`two_clocks/engine.py`; point to `decode_rows`, the per-step exact emits, and
+`exact_fraction = 1.000` in the participant T4 sample. The full M5 T4 rerun
+is still pending.
+
+### 24. What would make you revert the 1.15 margin?
+
+Any B-side flip outside the band, heavy held-out tail, exact-token mismatch,
+or failed T4 guard would make the 1.15 rung unacceptable: climb to the next
+safe rung, or restore the conservative `2.0` start / exact-decode Plan B if
+the ladder fails. Open `benchmark/calibrate_margin.py` and
+`two_clocks/guard.py`; inspect `flips_outside_band_B`, `safety_ladder`,
+`flips_outside_band`, `fallback_rate`, and `exact_fraction`. The calibrated
+sample's zero flips alone do not prevent a revert if new evidence fails.
 
 # Questions to ask yourself
 

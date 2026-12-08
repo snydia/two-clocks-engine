@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 
 from benchmark.live_check import _select_requests
-from benchmark.run_colab_all import Step, build_steps, run_steps
+from benchmark.run_colab_all import (
+    Step,
+    _print_summary,
+    build_steps,
+    run_steps,
+)
 from benchmark.synthetic import make_public_shaped
 from benchmark.validate_results import summarize, validate
 
@@ -36,6 +41,7 @@ COLAB_STEPS = [
     "ablate_prefix_cache",
     "ablate_prefill_policy",
     "live_check",
+    "live_check_ablation",
     "aggregate_extra_ablations",
     "summary",
 ]
@@ -840,6 +846,9 @@ def test_build_steps_ordering_and_install() -> None:
     assert practice_step.argv[practice_step.argv.index("--trials") + 1] == "3"
     assert "run_practice.py" in " ".join(practice_step.argv)
     assert by_name["live_check"].argv[-2:] == ["--variant", "optimized"]
+    ablation_step = by_name["live_check_ablation"]
+    assert ablation_step.argv[-2:] == ["--variant", "ablation"]
+    assert "mini_trace_ablation.json" in " ".join(ablation_step.argv)
 
     assert by_name["aggregate_extra_ablations"].action is not None
     assert by_name["summary"].action is not None
@@ -900,6 +909,78 @@ def test_run_steps_dry_run_never_executes(capsys) -> None:
     assert captured.out.count("[dry-run]") == 2
     assert "[dry-run] 1. one:" in captured.out
     assert "[dry-run] 2. two:" in captured.out
+
+
+def _mini_trace_document(counters: dict) -> dict:
+    """A synthetic ``live_check.py --out`` document with the given counters."""
+    return {
+        "variant": "ablation",
+        "environment": {"gpu": "Tesla T4"},
+        "exact": True,
+        "parts": [
+            {
+                "name": name,
+                "requests": [],
+                "counters": dict(counters),
+                "wall_ms": 1.0,
+            }
+            for name in ("burst", "pressure")
+        ],
+    }
+
+
+def _table_rows(stdout: str, workload: str) -> list[list[str]]:
+    return [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in stdout.splitlines()
+        if line.startswith(f"| {workload} |")
+    ]
+
+
+def test_summary_prints_per_variant_telemetry(
+    smoke_document: dict, tmp_path: Path, capsys
+) -> None:
+    _write_json(tmp_path / "practice.json", smoke_document)
+    _write_json(
+        tmp_path / "mini_trace_ablation.json",
+        _mini_trace_document(
+            {
+                "fallback_rate": 0.5,
+                "guard_tier2_total": 1,
+                "guard_tier3_total": 2,
+                "prefix_saved_tokens": 30,
+                "max_commits_per_request_per_step": 3,
+            }
+        ),
+    )
+
+    _print_summary(tmp_path)
+    stdout = capsys.readouterr().out
+
+    header = next(
+        line for line in stdout.splitlines() if line.startswith("| Workload |")
+    )
+    assert "Fallback" not in header
+    assert header.endswith("| Peak MiB | Guards |")
+
+    rows = _table_rows(stdout, "burst")
+    assert len(rows) == len(("baseline", "optimized", "ablation"))
+    assert all(len(row) == 12 for row in rows), rows
+
+    assert "Telemetry (live check):" in stdout
+    assert "- baseline: n/a" in stdout
+    assert (
+        "- optimized: fallback_rate=n/a, guard_tier2_total=n/a, "
+        "guard_tier3_total=n/a, prefix_saved_tokens=n/a, "
+        "max_commits_per_request_per_step=n/a"
+    ) in stdout
+    assert (
+        "- ablation: fallback_rate=burst=0.500, pressure=0.500, "
+        "guard_tier2_total=2, guard_tier3_total=4, prefix_saved_tokens=60, "
+        "max_commits_per_request_per_step=3"
+    ) in stdout
+    assert "Telemetry from results/mini_trace.json:" not in stdout
+    assert "Score: not scored (CPU smoke)." in stdout
 
 
 # ---------------------------------------------------------------------------

@@ -380,20 +380,43 @@ class TwoClocksEngine:
         decode_ms = 0.0
         guard_ms = 0.0
         fallback_ran = False
+        tier2_count = 0
+        tier3_count = 0
 
-        # 5-7. One fixed-width batched decode forward, then commit or guard.
+        # 5-7. One batched decode forward, then commit or guard.
         if self.cfg.batched_decode and live_rows:
-            rows: list[tuple[int, int, int] | None] = [None] * DECODE_WIDTH
-            for slot, req in live_rows:
+            # Compact the active rows (DESIGN C.1): the forward width is the
+            # number of live rows unless the fixed 8-row path is requested.
+            # ``row_refs`` maps each forward row to ``(row_index, slot, req)``;
+            # the row tuple's write column stays ``P + c - 1`` either way.
+            compact = self.cfg.compact_decode and len(live_rows) < DECODE_WIDTH
+            width = len(live_rows) if compact else DECODE_WIDTH
+            rows: list[tuple[int, int, int] | None] = [None] * width
+            row_refs: list[tuple[int, int, ReqState] | None] = [None] * width
+            for position, (slot, req) in enumerate(live_rows):
                 committed = len(req.committed)
-                rows[slot] = (
+                row = (
                     int(req.last_token),
                     req.P + committed - 1,
                     req.P + committed,
                 )
+                row_index = position if compact else slot
+                rows[row_index] = row
+                row_refs[row_index] = (row_index, slot, req)
             decode_start = time.perf_counter()
-            inputs = build_decode_inputs(rows, DECODE_WIDTH, self.device)
-            cache = SlotBatchCache(self.pool, inputs.write_cols, inputs.kv_len)
+            inputs = build_decode_inputs(rows, width, self.device)
+            slot_rows = (
+                torch.tensor(
+                    [slot for slot, _req in live_rows],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                if compact
+                else None
+            )
+            cache = SlotBatchCache(
+                self.pool, inputs.write_cols, inputs.kv_len, slot_rows
+            )
             with torch.inference_mode():
                 out = self.model(
                     input_ids=inputs.input_ids,
@@ -412,27 +435,37 @@ class TwoClocksEngine:
                     margins.to(torch.float64),
                 ]
             ).to("cpu")
-            id_host = packed[:DECODE_WIDTH].tolist()
-            margin_host = packed[DECODE_WIDTH:].tolist()
+            id_host = packed[:width].tolist()
+            margin_host = packed[width:].tolist()
             decode_ms = (time.perf_counter() - decode_start) * 1000.0
             self.telemetry.on_decode(len(live_rows), 1, decode_ms)
 
             # Read each row's candidate, margin and drift before any commit:
             # a tier-1 commit only changes its own request's state, so the
-            # guarded rows' ``d`` values stay exact across the two passes.
-            checked: list[tuple[int, ReqState, int, float, int]] = []
-            for slot, req in live_rows:
+            # guarded rows' ``d`` values stay exact across the passes.
+            checked: list[tuple[int, int, ReqState, int, float, int]] = []
+            for ref in row_refs:
+                if ref is None:
+                    continue
+                row_index, slot, req = ref
                 committed = len(req.committed)
                 lc = req.P + committed - 1
                 d = lc - int(req.exact_len)
                 checked.append(
-                    (slot, req, int(id_host[slot]), float(margin_host[slot]), d)
+                    (
+                        row_index,
+                        slot,
+                        req,
+                        int(id_host[row_index]),
+                        float(margin_host[row_index]),
+                        d,
+                    )
                 )
 
             # Pass 1 (DESIGN A.2 step 6): commit every row whose margin clears
             # ``eps1(d)``, in slot order, before any fallback forward runs.
-            guarded: list[tuple[int, ReqState, int, float, int]] = []
-            for slot, req, candidate, margin, d in checked:
+            guarded: list[tuple[int, int, ReqState, int, float, int]] = []
+            for row_index, slot, req, candidate, margin, d in checked:
                 if (
                     not self.cfg.paranoid
                     and margin >= self.table.eps_tier1(d)
@@ -442,23 +475,45 @@ class TwoClocksEngine:
                         req, candidate, step_commits, emit, emits
                     )
                     continue
-                guarded.append((slot, req, candidate, margin, d))
+                guarded.append((row_index, slot, req, candidate, margin, d))
 
-            # Pass 2 (DESIGN A.2 step 7): resolve the remaining rows through
-            # the guard, in slot order.  ``Guard.resolve`` records the margin.
-            for slot, req, candidate, margin, d in guarded:
+            # Pass 2a (DESIGN A.2 step 7): resolve every guarded row through
+            # tier 2, in slot order, and commit each accepted token at once.
+            deferred: list[tuple[int, ReqState, float, int]] = []
+            for row_index, slot, req, candidate, margin, d in guarded:
                 req.pending_token = candidate
-                req.pending_logits = logits[slot]
+                req.pending_logits = logits[row_index]
                 guard_start = time.perf_counter()
-                token, tier = self.guard.resolve(req, margin)
+                token, accepted = self.guard.resolve_tier2(req, margin)
                 guard_ms += (time.perf_counter() - guard_start) * 1000.0
                 req.pending_token = None
                 req.pending_logits = None
                 fallback_ran = True
+                tier2_count += 1
+                if accepted:
+                    fallbacks.append(
+                        {
+                            "rid": req.rid,
+                            "tier": 2,
+                            "margin": margin,
+                            "d": int(d),
+                        }
+                    )
+                    self._commit(req, token, step_commits, emit, emits)
+                else:
+                    deferred.append((slot, req, margin, d))
+
+            # Pass 2b: only after every tier-2 commit, rebuild the rejected
+            # rows.  No ready token waits behind a tier-3 rebuild.
+            for slot, req, margin, d in deferred:
+                guard_start = time.perf_counter()
+                token = self.guard.resolve_tier3(req)
+                guard_ms += (time.perf_counter() - guard_start) * 1000.0
+                tier3_count += 1
                 fallbacks.append(
                     {
                         "rid": req.rid,
-                        "tier": int(tier),
+                        "tier": 3,
                         "margin": margin,
                         "d": int(d),
                     }
@@ -492,8 +547,24 @@ class TwoClocksEngine:
             if req is not None and req.phase is Phase.DECODE
         )
         budget = prefill_budget(
-            n_decoders, fallback_ran, self._skipped_last, self.cfg
+            n_decoders,
+            fallback_ran,
+            self._skipped_last,
+            self.cfg,
+            tier3_ran=tier3_count > 0,
+            tier2_count=tier2_count,
         )
+        if (
+            self._skipped_last
+            and n_decoders > 0
+            and budget == 0
+            and tier3_count == 0
+        ):
+            # DESIGN A.3: a skip may happen at most one step in a row.  The
+            # tier-2 isolation rule must not starve prefill when fallbacks
+            # recur every step, so the step after a skip runs one chunk.  A
+            # step that actually rebuilt still runs no chunk.
+            budget = int(self.cfg.k_busy)
         self._skipped_last = budget == 0 and n_decoders > 0
         idle = n_decoders == 0
         idle_start = time.perf_counter()
@@ -592,6 +663,8 @@ class TwoClocksEngine:
             "decode_rows": len(live_rows),
             "decode_ms": float(decode_ms),
             "fallbacks": fallbacks,
+            "tier2_total": int(tier2_count),
+            "tier3_total": int(tier3_count),
             "prefill": prefill_records,
             "prefix_hits": prefix_hits,
             "emits": emits,

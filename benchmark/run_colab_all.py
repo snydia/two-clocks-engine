@@ -14,11 +14,13 @@ failure with a message that names the failing step:
 8. ``ablate_prefill_policy``: ``run_practice.py --variants ablation`` with
    ``TWO_CLOCKS_ABLATE=prefill_policy``
 9. ``live_check``: ``live_check.py --out results/mini_trace.json``
-10. ``aggregate_extra_ablations``: combine the extra ablations with the default
+10. ``live_check_ablation``: ``live_check.py --variant ablation
+    --out results/mini_trace_ablation.json``
+11. ``aggregate_extra_ablations``: combine the extra ablations with the default
     ``batched_decode`` ablation from ``practice.json`` into
     ``results/extra_ablations.json``
-11. ``summary``: print the Markdown summary table with the estimated numerical
-    score out of 70
+12. ``summary``: print the Markdown summary table with per-variant live-check
+    telemetry and the estimated numerical score out of 70
 
 ``--dry-run`` prints every command in order without touching CUDA, the GPU or
 the network, so it is safe on the CPU-only development machine.
@@ -238,6 +240,19 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
     )
     steps.append(
         Step(
+            "live_check_ablation",
+            [
+                sys.executable,
+                _script("live_check.py"),
+                "--out",
+                str(out_dir / "mini_trace_ablation.json"),
+                "--variant",
+                "ablation",
+            ],
+        )
+    )
+    steps.append(
+        Step(
             "aggregate_extra_ablations",
             note=f"write {out_dir / 'extra_ablations.json'}",
             action=lambda: _aggregate_ablations(out_dir),
@@ -377,16 +392,24 @@ TELEMETRY_KEYS = (
     "max_commits_per_request_per_step",
 )
 
+# The per-variant summary lines print this subset of the counters.
+SUMMARY_TELEMETRY_KEYS = (
+    "fallback_rate",
+    "guard_tier2_total",
+    "guard_tier3_total",
+    "prefix_saved_tokens",
+    "max_commits_per_request_per_step",
+)
 
-def _mini_trace_telemetry(out_dir: Path) -> dict[str, str]:
-    """Read the summary counters from ``results/mini_trace.json``.
+
+def _mini_trace_telemetry(path: Path) -> dict[str, str]:
+    """Read the summary counters from a ``live_check.py`` JSON document.
 
     Returns ``n/a`` for every key when the file or a counter is missing.
     Counters are summed across the burst and pressure parts; ``fallback_rate``
     is shown per part and the commit cap takes the maximum.
     """
     empty = {key: "n/a" for key in TELEMETRY_KEYS}
-    path = out_dir / "mini_trace.json"
     if not path.is_file():
         return empty
     try:
@@ -428,20 +451,25 @@ def _fmt(value: float | None, digits: int = 1) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
+def _telemetry_line(variant: str, counters: dict[str, str]) -> str:
+    parts = ", ".join(
+        f"{key}={counters.get(key, 'n/a')}" for key in SUMMARY_TELEMETRY_KEYS
+    )
+    return f"- {variant}: {parts}"
+
+
 def _print_summary(out_dir: Path) -> None:
     document = _load_json(out_dir / "practice.json")
     public_inputs = ROOT / "public-inputs.json"
     inputs = _load_json(public_inputs) if public_inputs.is_file() else None
-    telemetry = _mini_trace_telemetry(out_dir)
-    fallback = telemetry.get("fallback_rate", "n/a")
 
     header = (
         "| Workload | Variant | Exact | Burst p95 TTFT (ms) | ratio | "
         "Pressure p95 gap (ms) | ratio | Pressure p95 TTFT (ms) | "
-        "Makespan (ms) | % baseline | Peak MiB | Fallback | Guards |"
+        "Makespan (ms) | % baseline | Peak MiB | Guards |"
     )
     print(header)
-    print("| " + " | ".join(["---"] * 13) + " |")
+    print("| " + " | ".join(["---"] * 12) + " |")
 
     for workload in WORKLOADS:
         metrics = workload_metrics(document, workload, inputs)
@@ -471,7 +499,7 @@ def _print_summary(out_dir: Path) -> None:
                 guards = "PASS" if entry["guard"] else "FAIL"
             print(
                 "| {wl} | {variant} | {exact:.3f} | {burst} | {br} | {gap} | "
-                "{pr} | {pttft} | {makespan} | {pct} | {peak} | {fb} | "
+                "{pr} | {pttft} | {makespan} | {pct} | {peak} | "
                 "{guards} |".format(
                     wl=workload,
                     variant=variant,
@@ -488,14 +516,17 @@ def _print_summary(out_dir: Path) -> None:
                     makespan=_fmt(entry["makespan"]),
                     pct="n/a" if pct is None else f"{pct:.1f}%",
                     peak=_fmt(entry["peak"]),
-                    fb=fallback,
                     guards=guards,
                 )
             )
 
-    print("\nTelemetry from results/mini_trace.json:")
-    for key in TELEMETRY_KEYS:
-        print(f"- {key}: {telemetry.get(key, 'n/a')}")
+    print("\nTelemetry (live check):")
+    print("- baseline: n/a")
+    for variant, filename in (
+        ("optimized", "mini_trace.json"),
+        ("ablation", "mini_trace_ablation.json"),
+    ):
+        print(_telemetry_line(variant, _mini_trace_telemetry(out_dir / filename)))
 
     environment = document.get("environment", {})
     gpu = str(environment.get("gpu", "")).strip().lower()

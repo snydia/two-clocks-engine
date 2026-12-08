@@ -120,6 +120,31 @@ def test_prefill_budget_matches_every_design_a3_branch() -> None:
     assert prefill_budget(0, True, True, optimized) == 2
 
 
+def test_prefill_isolation_keyword_rules() -> None:
+    optimized = EngineConfig.from_variant("optimized", env={})
+
+    # A tier-3 rebuild consumes the step; no chunk runs.
+    assert prefill_budget(3, False, False, optimized, tier3_ran=True) == 0
+    assert prefill_budget(3, True, True, optimized, tier3_ran=True) == 0
+    # Two or more tier-2 forwards also fill the step.
+    assert prefill_budget(3, False, False, optimized, tier2_count=2) == 0
+    assert prefill_budget(3, False, False, optimized, tier2_count=5) == 0
+    # One tier-2 forward keeps the pre-existing one-skip rule.
+    assert prefill_budget(3, True, False, optimized, tier2_count=1) == 0
+    assert prefill_budget(3, True, True, optimized, tier2_count=1) == 1
+    # No decoders: the isolation rules do not apply.
+    assert prefill_budget(0, False, False, optimized, tier3_ran=True) == 2
+    assert prefill_budget(0, False, False, optimized, tier2_count=9) == 2
+
+
+def test_prefill_budget_positional_calls_are_unchanged() -> None:
+    optimized = EngineConfig.from_variant("optimized", env={})
+    assert prefill_budget(3, False, False, optimized) == 1
+    assert prefill_budget(3, True, False, optimized) == 0
+    assert prefill_budget(3, True, True, optimized) == 1
+    assert prefill_budget(0, True, True, optimized) == 2
+
+
 def test_prefill_policy_ablation_lowers_the_idle_budget() -> None:
     ablation = EngineConfig.from_variant(
         "ablation", env={"TWO_CLOCKS_ABLATE": "prefill_policy"}

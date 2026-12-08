@@ -56,14 +56,23 @@ def prefill_budget(
     fallback_ran: bool,
     skipped_last: bool,
     cfg: EngineConfig,
+    *,
+    tier3_ran: bool = False,
+    tier2_count: int = 0,
 ) -> int:
     """Number of prefill chunks this step may run (DESIGN A.3).
 
     With decoders the budget is ``k_busy``; a B=1 fallback in the same step
     replaces the chunk, but only one step in a row, so the next step must run
-    at least one chunk.  With no decoders it is ``k_idle``.
+    at least one chunk.  A tier-3 rebuild stalls the step, and two or more
+    tier-2 forwards already consume its forward budget, so both force zero.
+    With no decoders it is ``k_idle``.
     """
     if n_decoders > 0:
+        if tier3_ran:
+            return 0
+        if int(tier2_count) >= 2:
+            return 0
         if fallback_ran and not skipped_last:
             return 0
         return int(cfg.k_busy)
