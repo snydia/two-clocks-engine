@@ -642,7 +642,11 @@ def test_emission_order_mix_survives_every_slot_permutation() -> None:
     mix_seen = False
     for permutation in itertools.permutations(range(3)):
         requests = [dict(base_requests[index]) for index in permutation]
-        result = _run(model, requests, EngineConfig("optimized"))
+        result = _run(
+            model,
+            requests,
+            EngineConfig("optimized", tier3_sticky_after=3, tier3_replay_cap=0),
+        )
         _assert_exact(result, requests, model)
         _assert_step_ordering(result)
         _trace_totals_match_spy(result)
@@ -685,7 +689,7 @@ def _sticky_case(tmp_path, name, output_tokens, sticky_after=None):
 
 
 def test_exactly_two_rebuilds_never_enter_sticky(tmp_path) -> None:
-    result = _sticky_case(tmp_path, "two", 6)
+    result = _sticky_case(tmp_path, "two", 6, sticky_after=3)
     assert _fallback_tiers(result, "r0") == [3, 3]
     assert result.snapshot["exact_sticky_requests"] == 0
     # The commit spy marks every commit made by a demoted request, so an empty
@@ -696,7 +700,7 @@ def test_exactly_two_rebuilds_never_enter_sticky(tmp_path) -> None:
 
 
 def test_exactly_three_rebuilds_enter_sticky_and_stay_exact(tmp_path) -> None:
-    result = _sticky_case(tmp_path, "three", 8)
+    result = _sticky_case(tmp_path, "three", 8, sticky_after=3)
     assert _fallback_tiers(result, "r0") == [3, 3, 3]
     assert result.snapshot["exact_sticky_requests"] == 1
     assert result.snapshot["guard_tier3_forwards"] == 6
@@ -706,6 +710,52 @@ def test_exactly_three_rebuilds_enter_sticky_and_stay_exact(tmp_path) -> None:
     # Every token after the demotion still matches the oracle (checked above)
     # and no further fallback happens once sticky exact mode took over.
     assert len(_fallback_tiers(result, "r0")) == 3
+
+
+def test_default_config_demotes_after_one_rebuild(tmp_path) -> None:
+    """The optimized default stops rebuilding a request that already drifted."""
+    result = _sticky_case(tmp_path, "default_one", 6)
+    assert _fallback_tiers(result, "r0") == [3]
+    assert result.snapshot["exact_sticky_requests"] == 1
+    assert [event for event in result.events if event[1] == "commit-exact"]
+
+
+def test_replay_cap_forces_an_early_rebuild_and_bounds_it(tmp_path) -> None:
+    # Every step has a wide margin, so only the replay cap can force a
+    # rebuild here.
+    model = DriftLM(
+        _drift_config(),
+        margin_rule(VOCAB, big_margin=6.0, small_margin=6.0, big_parity=1),
+        batch_delta=0.1,
+        kv_drift=0.0,
+    )
+    requests = _requests_from_spec([(130, 6, 3)])
+
+    control = _run(
+        model,
+        requests,
+        EngineConfig("optimized", tier3_replay_cap=0,
+                     trace_path=str(tmp_path / "cap_off.jsonl")),
+    )
+    _assert_exact(control, requests, model)
+    assert _fallback_tiers(control, "r0") == []
+
+    capped = _run(
+        model,
+        requests,
+        EngineConfig("optimized", tier3_replay_cap=2, tier3_sticky_after=4,
+                     trace_path=str(tmp_path / "cap_on.jsonl")),
+    )
+    _assert_exact(capped, requests, model)
+    records = [
+        record
+        for step_record in capped.records
+        for record in step_record["fallbacks"]
+        if record["rid"] == "r0"
+    ]
+    assert records, "the replay cap never forced a rebuild"
+    assert {int(record["d"]) for record in records} == {2}, records
+    assert capped.snapshot["exact_sticky_requests"] == 0
 
 
 def test_sticky_threshold_comes_from_the_config(tmp_path) -> None:
@@ -744,8 +794,9 @@ def test_three_rebuilds_inside_a_24_request_trace_harmless(tmp_path) -> None:
         "prompt_ids": [(position * 7) % VOCAB for position in range(130)],
         "output_tokens": 8,
     }
-    result = _run(model, requests, EngineConfig("optimized", trace_path=str(
-        tmp_path / "trace.jsonl")))
+    result = _run(model, requests, EngineConfig(
+        "optimized", trace_path=str(tmp_path / "trace.jsonl"),
+        tier3_sticky_after=3))
     _assert_exact(result, requests, model)
     assert result.snapshot["max_commits_per_request_per_step"] <= COMMIT_CAP
     assert result.snapshot["active_max"] <= 8

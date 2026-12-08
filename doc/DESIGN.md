@@ -44,8 +44,9 @@ practice experiment. CPU fixtures and tests live in `tests/` and
 
 Milestones 3 and 4 are implemented. The module map and verification records
 below distinguish CPU-only evidence from participant-run T4 evidence.
-Milestone 5's guard, scheduler and compact-batch changes are implemented; the
-M5 T4 rerun remains pending, so its expected gap reduction is a hypothesis.
+Milestone 5's guard, scheduler and compact-batch changes are implemented.
+Milestone 6 adds early sticky demotion and a replay cap; its expected pressure
+gap reduction is a hypothesis until the participant reruns on T4.
 
 The report file `report.pdf` is hand-typed by the participant and is not part of
 this document.
@@ -139,8 +140,8 @@ heavy tail, and selects the first rung with zero such flips and no retry.
 that climb. The written calibration JSON records `safety_factor`,
 `safety_ladder`, and `checks.flips_outside_band_B`.
 
-The request stays in batched decode through its first two tier-3 rebuilds and
-becomes sticky exact at the third (`tier3_sticky_after=3`). Each `step` now
+At the M5 implementation point, the configured sticky threshold was three;
+Milestone 6 supersedes that setting with a one-rebuild default. Each `step` now
 commits in three ordered passes: (1) all tier-1-safe rows in slot order; (2)
 all tier-2 accepted rows in slot order; (3) only then tier-3 rebuild rows. Thus
 no ready tier-1 or tier-2 token waits behind a tier-3 rebuild. Prefill is
@@ -178,8 +179,8 @@ Implementation details that differ from a simple per-row guard walkthrough:
   cache, token and call shape as the oracle, so its argmax is exact and
   `exact_len` advances to `Lc+1`. For `d > 0`, tier 2 is accepted only when
   `m2 >= eps2(d)`; otherwise tier 3 rebuilds from `exact_len` through `Lc` in
-  `d+1` teacher-forced calls. The request stays batched after its first two
-  rebuilds and becomes sticky exact after its third.
+  `d+1` teacher-forced calls. Under M6 defaults, the first tier-3 rebuild moves
+  the request to sticky exact; custom configurations can set another threshold.
 - Prefill calls `prefill_budget(n_decoders, fallback_ran, skipped_last,
   tier3_ran, tier2_count)`; `n_decoders` is counted from requests still in
   `Phase.DECODE` after decode passes. Any tier-3 rebuild or at least two tier-2
@@ -209,6 +210,66 @@ gap, and decode/prefill/guard phase timings. The public-shaped burst workload
 measured `prefix_hit_chunks = 8`, `prefix_saved_tokens = 1024`, and
 `prefix_full_hits = 4`, with all 288 emitted tokens matching the single-request
 oracle.
+
+### As built: Milestone 6
+
+M6 changes the guard policy defaults and pass routing in
+`two_clocks/config.py`, `guard.py`, and `engine.py`. `EngineConfig` defaults to
+`tier3_sticky_after=1` and `tier3_replay_cap=4`; setting the cap to `0` disables
+it. `Guard.__init__` also defaults `sticky_after` to 1. The engine computes
+drift distance `d` from the current logical position and `exact_len`: when the
+cap is enabled and `d >= tier3_replay_cap`, pass 1 cannot commit through tier
+1, and pass 2a skips tier 2 and defers the row directly to pass 2b's exact
+tier-3 rebuild. Thus one stall can never replay more than the configured cap;
+a row at the threshold cannot spend more steps growing its drift before
+rebuilding. A cap does not weaken the exactness contract: all
+replayed output still comes from the oracle-shaped exact rebuild path. For
+`tier3_replay_cap=0`, the prior tier-routing policy is retained.
+
+Workload-level cache ownership is unchanged: batched rows use their `KVPool`
+slots; tier 3 reconstructs from the request's exact prefix, and a request moved
+to sticky exact continues to own/use its exact cache. The cap bounds drift
+accumulated within one stall, not cache capacity or total request length.
+Existing telemetry exposes the effect: per-step `tier2_total` and
+`tier3_total`, `guard_tier3_total`, `guard_tier3_forwards`, `guard_time_ms` /
+`step_wall_ms`, and `exact_sticky_requests`. The request-level exactness
+invariant is unchanged: emitted tokens remain oracle argmaxes; new tests cover
+the one-rebuild default and bounded early-rebuild behavior.
+
+The motivating participant T4 run measured the merged M5 implementation, not
+M6. Exactness was `1.000` on every workload and variant. Burst p95 TTFT changed
+from `7995.9` to `3393.5 ms`; Pressure p95 TTFT changed from `11607.9` to
+`9669.1 ms`, and makespan from `13076.5` to `10836.6 ms`. However Pressure p95
+worst gap worsened from `375.5` to `1053.8 ms`, lowering its score from `4.52`
+to `3.56` of 20 and the total estimate from `54.52` to `53.56`. Calibration is
+not the diagnosis: `safety_factor=1.15`, `flips_outside_band_B=0`,
+`eps1=0.14–0.23`, and `eps2=0.0–0.225`; calibration was truncated at its
+1800 s cap after 18,480 positions. In one 73-step optimized Pressure trace,
+median step time was `112.5 ms`, p90 `221.7 ms`, and nine tier-3 rebuild steps
+accounted for `3260.4 ms` guard time within a `10836.6 ms` makespan. The six
+slowest steps cost `263.8–923.9 ms` of guard time each and block every row of
+that step; replay cost was about `55 ms` per position (`d=17`: `923.9 ms`,
+`d=8`: `351.6 ms`, `d=4`: `290.1 ms`, `d=1`: `109.9–151.9 ms`). Requests
+replayed twice (`d=6`, then `d=17`) because the M5 sticky threshold was three.
+
+The two M6 decisions follow from this trace. First, demote to sticky exact
+after one rebuild (`tier3_sticky_after=1`), rather than permitting a second
+expensive rebuild on a request that has already shown a stall; the expected
+benefit is fewer repeated rebuilds, with the trade-off of earlier permanent
+B=1 decoding. Second, force `d >= 4` to skip both the tier-1 shortcut and
+tier-2 check and go straight to exact replay; the expected benefit is to
+prevent a long stall growing to `d=17`, while preserving exact rebuild as the
+authority. These are hypotheses, not measured effects. The predicted Pressure
+p95 worst gap is roughly `330–500 ms`, **unverified until the participant
+reruns on T4**. The participant has not verified M6 exactness, latency, score,
+replay bounds, or any other T4 gate.
+
+Two alternatives were rejected for each decision. For stickiness, keeping the
+three-rebuild threshold leaves room for repeat stalls, while making every
+request sticky at admission discards batching without rebuild evidence. For the
+cap, leaving the path unbounded permits expensive `d` growth, while using a
+smaller cap risks replacing moderate tier-2 checks with frequent full replays;
+4 is an initial hypothesis grounded in the observed cost increase by `d=4`.
 
 Known gaps:
 
@@ -243,11 +304,11 @@ The associated safety-`2.0` calibration covered `20,227` positions and reported
 Pressure wall time was `10.03 s` over `53` steps. These counters localize the
 tail regression to tier-3 rebuild work and sticky demotion, not throughput.
 
-The M5 implementation targets that mechanism by ordering all accepted commits
-before rebuilds, isolating prefill on expensive guard steps, delaying sticky
-demotion to the third rebuild, and compacting the active batch. Its effect on
-the measured T4 tail gap is **not measured**: the 12-step rerun is pending.
-Gap reduction is a hypothesis to test against `guard_tier3_total`,
+The M5 implementation targeted that mechanism by ordering all accepted commits
+before rebuilds, isolating prefill on expensive guard steps, using its then-
+configured third-rebuild sticky threshold, and compacting the active batch.
+Its effect on the measured T4 tail gap is **not measured**: the 12-step rerun
+is pending. Gap reduction is a hypothesis to test against `guard_tier3_total`,
 `exact_sticky_requests`, per-step `tier3_total`/`tier2_total`,
 `step_wall_ms`, and the replay's pressure gap metric.
 
@@ -794,16 +855,19 @@ Times are engine-clock ms from the first `step` call. The judge's own timestamps
 | Start at safety 1.15 and climb 1.5, 2.0, 4.0 only when held-out B requires it | Chosen | The starting epsilon is `2.3 × delta_max`, above the theoretical `2 × delta_max` flip bound; B must show zero out-of-band flips at the selected rung. |
 | Keep safety 2.0 as the unconditional starting point | Rejected | The participant's measured `eps1` was 0.25–0.406 and live `fallback_rate` remained 0.219/0.304; this keeps the old margin without testing lower rungs against held-out B evidence. |
 | Drop the margin guard and trust batch argmax | Rejected | It can commit a flipped batched candidate and violates the exact-output contract. |
-| Enter sticky exact mode after the third tier-3 rebuild | Chosen | The first two clean rebuilds restore exact prefix history and allow batched decode again; repeated rebuild evidence is needed before permanent B=1 mode. |
-| Enter sticky exact mode after the first rebuild | Rejected | One recovered drift event would permanently remove the request from batching. |
-| Never enter sticky exact mode | Rejected | Persistent rebuild-prone requests can repeatedly pay tier-3 work. |
+| M5: enter sticky exact mode after the third tier-3 rebuild | Superseded by M6 | M5 T4 exposed repeat rebuild costs; M6 defaults to demotion after the first rebuild. |
+| M6: enter sticky exact mode after the first rebuild | Chosen | Avoid a second expensive rebuild on a request already shown to stall; exactness is retained, though batching is given up earlier. |
+| Retain the third-rebuild threshold or demote at admission | Rejected | The former permits repeat stalls; the latter abandons batching without evidence. |
+| Leave replay distance unbounded | Rejected | A stall can grow to costly d values before rebuilding. |
+| Force exact replay at d >= 4 (default cap) | Chosen | Skip tier 1 and tier 2 once drift reaches the threshold; exact replay remains authoritative. |
+| Use a smaller cap or disable the cap | Rejected | A smaller cap risks frequent full replays; disabling leaves the observed high-d stall possible. |
 | Commit tier 1, then accepted tier 2, then tier 3; isolate prefill on rebuild and 2+ tier-2 steps | Chosen | The measured Pressure symptom was 885.8 ms p95 worst gap vs 400.0 ms, with 8 tier-3 rebuilds; no ready tier-1/tier-2 token waits behind a rebuild. |
 | Resolve each row fully before considering the next | Rejected | An early tier-3 row blocks later rows that can already commit at tier 1 or tier 2. |
 | Run prefill on every step regardless of rebuilds | Rejected | Chunk work extends the already-long rebuild step and worsens the stream tail; the one-skip rescue handles starvation without overriding rebuild isolation. |
 
 ---
 
-## F. File-by-file interfaces (M2 to M5)
+## F. File-by-file interfaces (M2 to M6)
 
 General rules:
 
@@ -822,13 +886,13 @@ General rules:
 | `oracle.py` | M2 — done | single-request oracle |
 | `request.py` | M2 — done | request validation and `ReqState` |
 | `baseline.py` | M2 — done | literal reference baseline engine |
-| `config.py` | M3/M5 — done | frozen `EngineConfig`; `tier3_sticky_after=3`, `compact_decode=True` |
+| `config.py` | M3/M5/M6 — done | frozen `EngineConfig`; `tier3_sticky_after=1`, `tier3_replay_cap=4` (0 disables), `compact_decode=True` |
 | `telemetry.py` | M3 — done | counters and buffered JSONL trace |
 | `kv_pool.py` | M3/M5 — done | `KVPool`, `SlotBatchCache`, `SlotDecodeLayer`; compact row-to-slot gather/scatter map |
 | `prefix_cache.py` | M3 — done | `PrefixTrie`, `TrieNode` |
 | `scheduler.py` | M3/M5 — done | SRPF picker and tier-aware prefill budget with one-skip rescue |
-| `guard.py` | M3/M5 — done | `MarginTable`, three-tier guard; sticky exact after 3 tier-3 rebuilds |
-| `engine.py` | M3/M5 — done | `TwoClocksEngine`, `make_engine`; three-pass commits and compact active decode |
+| `guard.py` | M3/M5/M6 — done | `MarginTable`, three-tier guard; default sticky threshold 1 rebuild |
+| `engine.py` | M3/M5/M6 — done | `TwoClocksEngine`, `make_engine`; three-pass commits, replay-cap routing and compact active decode |
 | `margin_table.json` | M3 — present, uncalibrated | initial epsilon table (B.5) |
 
 Signatures:
@@ -895,7 +959,8 @@ class EngineConfig:
     k_idle: int = 2
     idle_quantum_ms: float = 120.0
     aging_ms_per_chunk: float = 300.0
-    tier3_sticky_after: int = 3
+    tier3_sticky_after: int = 1
+    tier3_replay_cap: int = 4  # 0 disables the cap
     compact_decode: bool = True
     prefix_budget_bytes: int = 1 << 30
     paranoid: bool = False
@@ -1014,7 +1079,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
 | `benchmark/calibrate_margin.py` | M3/M5 — implemented; one participant T4 sample recorded, full gate not verified | CLI: `--out PATH`, `--write-table PATH`, `--seeds 0-199`, `--min-positions 20000`, `--max-seconds 1800`, `--progress-every 500`, `--safety-factor S` (optional starting rung; default 1.15), `--smoke-cpu`. Tries ladder `1.15, 1.5, 2.0, 4.0`; result JSON records selected `safety_factor`, per-rung `safety_ladder`, and `flips_outside_band_B`. |
 | `benchmark/probe_row_invariance.py` | M3 — implemented, T4 run outstanding | CLI: `--out PATH`, `--smoke-cpu`. Per op class: bitwise equal (bool), max abs diff, SDPA backend; also `logits_to_keep` 0 vs 1 equality (B.1). |
 | `benchmark/live_check.py` / `benchmark/mini_trace.py` + `benchmark/mini_trace.json` | M4 — implemented, T4 run outstanding | `live_check.py` CLI: `--variant optimized|ablation`, `--config PATH`, `--out PATH`, `--smoke-cpu`, `--inputs PATH`; `mini_trace.py` is its alias. Runs both parts after warmup, checks exactness against the oracle, and prints per-request timing rows, commit timeline and counters. |
-| `benchmark/run_colab_all.py` / `benchmark/t4_experiment.py` | M4/M5 — implemented, requested 12-step M5 rerun pending | `run_colab_all.py` CLI: `--all [--out-dir results] [--trials 3] [--skip-calibration] [--skip-probe] [--install] [--dry-run]`; `t4_experiment.py` is its alias. Pipeline calibration uses the M5 ladder unless calibration is skipped. |
+| `benchmark/run_colab_all.py` / `benchmark/t4_experiment.py` | M4/M5/M6 — implemented; M6 T4 rerun pending | `run_colab_all.py` CLI: `--all [--out-dir results] [--trials 3] [--skip-calibration] [--skip-probe] [--install] [--dry-run]`; `t4_experiment.py` is its alias. Pipeline calibration uses the M5 ladder unless calibration is skipped. |
 
 #### Driver and metric definitions as built
 
@@ -1247,20 +1312,47 @@ it on a T4.
 
 ## Milestone 5 verification
 
-- Full CPU suite: `489 passed, 5 skipped`, zero warnings, about 387 s. The
-  skipped tests are CUDA-gated; this is not a T4 rerun of the M5 implementation.
+- Full CPU suite at the M5 handoff: `489 passed, 5 skipped`, zero warnings. The skipped
+  tests are CUDA-gated; this is not a T4 rerun of the M5 implementation.
 - M5 implementation and regression documentation are present: safety ladder,
   delayed sticky exact transition, three-pass commit order, tier-aware prefill
   isolation/rescue and compact active batching. The selected T4 symptom and
   measurements that motivated these changes are recorded above.
-- The M5 T4 effect is **not measured**. Its requested 12-step rerun is pending;
-  the predicted reduction in Pressure p95 worst gap remains a hypothesis.
+- The M5 participant run is measured as described above; the requested M5
+  12-step rerun was not performed. M6 has not been measured on T4; its
+  predicted reduction in Pressure p95 worst gap remains a hypothesis.
 - Keep the remaining T4 gates not verified: row-invariance probe; full
   calibration/table gate across judged shapes; T4 `results/practice.json` and
   independent validation; full live-check runtime gate; T4 CUDA exactness and
   parity across traces; 125% latency guards on required practice/official
   traces; and actual score. The participant's 20,227-position calibration
   sample and live-check regression counters do not discharge these gates.
+
+## Milestone 6 verification
+
+- Collection reports 496 tests, including 5 CUDA-gated skips (491 CPU tests).
+  The full run completed with `491 passed, 5 skipped in 404.15s`, zero warnings.
+  `tests/test_repo_layout.py` passes (4 tests).
+- New coverage: `test_default_config_demotes_after_one_rebuild` pins the new
+  sticky default, and `test_replay_cap_forces_an_early_rebuild_and_bounds_it`
+  proves the cap forces a `d=2` rebuild on a trace whose margins never fall
+  back. The tier-ordering fixtures set `tier3_replay_cap=0`, because their
+  purpose is the plain tier-1/tier-2/tier-3 timeline, and older ladder tests
+  pin `tier3_sticky_after=3` explicitly.
+- T4 verification is absent: no M6 run exists, so the predicted `330-500 ms`
+  Pressure gap and the replay-cap effect on `guard_tier3_forwards` are
+  hypotheses.
+- M6 code is present: sticky demotion defaults to the first tier-3 rebuild and
+  `tier3_replay_cap=4` routes `d >= 4` directly to tier 3; `0` disables this
+  routing cap. Exactness remains guarded by tier-3 replay and M6 edge tests.
+- The supplied participant T4 numbers are M5 measurements and motivate the
+  change; no M6 T4 outcome is established. The predicted Pressure p95 worst gap
+  of roughly `330–500 ms` is a hypothesis, **not verified until the participant
+  reruns on T4**.
+- T4 row-invariance probe, full calibration/table gate, T4 practice JSON and
+  independent validation, live-check runtime, CUDA exactness, M6 exactness,
+  latency, replay-bound behavior, score, and all remaining T4 acceptance gates
+  stay **not verified**.
 
 ## H. Risk register
 

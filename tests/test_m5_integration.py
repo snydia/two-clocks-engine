@@ -539,8 +539,12 @@ def tier_run(tmp_path_factory) -> TierRun:
         "cpu",
         0,
         8,
-        EngineConfig.from_variant(
-            "optimized", env={"TWO_CLOCKS_TRACE": str(trace_path)}
+        # The replay cap has its own test; keep this fixture on the plain
+        # tier-1/tier-2/tier-3 timeline.
+        EngineConfig(
+            "optimized",
+            trace_path=str(trace_path),
+            tier3_replay_cap=0,
         ),
     )
     # The tier-3 rebuild is the stall this milestone moves out of the way;
@@ -668,8 +672,12 @@ def test_tier3_step_runs_no_prefill_chunk(tmp_path) -> None:
         "cpu",
         0,
         8,
-        EngineConfig.from_variant(
-            "optimized", env={"TWO_CLOCKS_TRACE": str(trace_path)}
+        # The replay cap has its own test; keep this fixture on the plain
+        # tier-1/tier-2/tier-3 timeline.
+        EngineConfig(
+            "optimized",
+            trace_path=str(trace_path),
+            tier3_replay_cap=0,
         ),
     )
     long_prompt = [TIER_T1A] + [

@@ -31,7 +31,14 @@ class EngineConfig:
     k_idle: int = 2
     idle_quantum_ms: float = 120.0
     aging_ms_per_chunk: float = 300.0
-    tier3_sticky_after: int = 3
+    # A rebuild replays one exact forward per drifted position, about 55 ms
+    # per position on a T4.  A request that has drifted once keeps drifting,
+    # so a second rebuild only costs another stall.  Demote it after the
+    # first rebuild and never rebuild it again.
+    tier3_sticky_after: int = 1
+    # Force the exact replay before a row drifts further than this many
+    # positions, which bounds the cost of one stall.  0 disables the cap.
+    tier3_replay_cap: int = 4
     compact_decode: bool = True
     prefix_budget_bytes: int = 1 << 30
     paranoid: bool = False

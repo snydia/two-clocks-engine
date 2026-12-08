@@ -1,9 +1,10 @@
 # Live walkthrough
 
 Use the seven beats in order. Each beat takes about 40 seconds, for 4:40 total;
-leave 20 seconds for a final question. M5 is implemented and the CPU suite
-passes. The participant's T4 calibration and regression observations are
-measured, but the M5 12-step rerun and full T4 gates remain unverified. Do not
+leave 20 seconds for a final question. M6 is implemented; 496 tests collect
+(491 CPU tests and 5 CUDA-gated skips) and the full CPU run reports 491 passed,
+5 skipped, zero warnings. The supplied participant T4 run measures M5, not M6,
+so M6's expected effect and all unmeasured T4 gates remain unverified. Do not
 present the TinyQwen smoke as a T4 latency result.
 
 ## Beat 1 — Problem and the two clocks (0:00–0:40) — Show today
@@ -49,7 +50,8 @@ the measured delta maximum, above the 2-times flip bound. Tier 1 accepts a row
 when `m1 >= eps1(d)`. Tier 2 runs B=1 from current pool KV. At `d == 0` that
 KV is oracle-exact, so identical token, prefix and B=1 call shape make the
 tier-2 argmax exact; at `d > 0`, it needs `eps2(d)` or an exact tier-3 rebuild.
-Three rebuilds make a request sticky exact. The participant's T4 sample had
+By default, one rebuild makes a request sticky exact. The M5 participant T4
+sample had
 `flips_outside_band_B = 0`; live-check counters were `fallback_rate = 0.219`
 (Pressure) / `0.304` (Burst), `guard_tier3_total = 8`, and
 `exact_sticky_requests = 4`. The checked-in table is still uncalibrated
@@ -88,12 +90,14 @@ the uncalibrated `eps1 = 1.0`; optimized is consequently slower than baseline.
 That is an intentionally conservative tiny-model artifact, not a T4 latency
 claim. The 24-request, 768-token-prompt, 64-output smoke took 3.76 s optimized
 and 2.22 s ablation on CPU. T4 row-invariance, calibrated epsilons, latency,
-TTFT and full guard gates are not verified. The participant's T4 sample was
-exact (`1.000` across variants), with Burst p95 TTFT `8448.7 -> 4217.3 ms`
-and makespan `62.4%` of baseline. Pressure p95 worst gap regressed
-`400.0 -> 885.8 ms` (`4.52/20`) even though makespan was `91.3%` of baseline,
-p95 TTFT was `11756.8` vs `12589.8 ms`, and guards passed. The 12-step M5
-rerun is pending; do not claim M5 fixed the gap.
+TTFT and full guard gates are not verified for M6. The supplied participant
+T4 run of merged M5 was exact (`1.000` across variants); Burst p95 TTFT was
+`7995.9 -> 3393.5 ms`. Pressure p95 TTFT was `11607.9 -> 9669.1 ms` and
+makespan `13076.5 -> 10836.6 ms`, but worst gap regressed `375.5 -> 1053.8 ms`
+(`3.56/20`, total estimate `53.56`). One trace attributed `3260.4 ms` guard
+time to nine tier-3 steps. M6 is intended to reduce that tail; its predicted
+Pressure worst gap of roughly `330–500 ms` is **not verified until a participant
+reruns on T4**.
 
 # Architecture decision records
 
@@ -112,7 +116,7 @@ margin table is not calibrated for the judged T4.
 ### ADR 2 — Guard the batch in three tiers
 
 - **Context:** A B=1 retry can still read KV drift written by earlier batched steps.
-- **Decision:** Tier 1 margin accept, tier 2 B=1 on current KV, tier 3 exact rebuild; sticky exact after three rebuilds.
+- **Decision:** Tier 1 margin accept, tier 2 B=1 on current KV, tier 3 exact rebuild; M6 defaults to sticky exact after one rebuild.
 - **Alternatives rejected:** A single B=1 retry; always decode every request B=1.
 - **Consequence:** Tier 2 is provably exact at `d == 0`; at `d > 0` use epsilon or rebuild.
 - **Proof:** `two_clocks/guard.py`, `Guard.resolve_tier2`/`resolve_tier3`; `guard_rows_checked`, `fallback_rate`, `guard_tier3_total`, `guard_tier3_forwards`, `flips_outside_band`. The participant T4 sample reported `guard_tier3_total = 8`; full T4 gates remain unverified.
@@ -213,13 +217,13 @@ margin table is not calibrated for the judged T4.
 - **Consequence:** Lower epsilon is only accepted with held-out evidence; this does not make a calibration sample a guarantee for hidden shapes. The M5 latency effect has not been measured.
 - **Proof:** `benchmark/calibrate_margin.py`, `_calibrate_ladder`; `safety_ladder`, `flips_outside_band_B`, and `fallback_rate`. The measured sample covered `20,227` positions with zero B flips.
 
-### ADR 15 — Delay sticky demotion until rebuilds persist
+### ADR 15 — M5 sticky threshold (superseded by M6)
 
 - **Context:** T4 Pressure had `guard_tier3_total = 8`, `exact_sticky_requests = 4`, and a p95 worst gap of `885.8 ms` versus `400.0 ms` baseline.
-- **Decision:** Let a successful clean rebuild restore exact KV and return the request to batching; only enter permanent sticky-exact mode after the third tier-3 rebuild.
-- **Alternatives rejected:** Demote permanently after the first clean rebuild, which can strand a recovered request in B=1; keep rebuilding indefinitely, which repeats expensive tier-3 work.
-- **Consequence:** The first two rebuilds heal history without an immediate permanent mode change; repeated rebuild evidence still triggers exact decoding. Sticky mode itself remains exact and persistent.
-- **Proof:** `two_clocks/guard.py`, `_tier3`; `tier3_count`, `exact_sticky_requests`, `guard_tier3_total`, and the measured Pressure gap `885.8 ms`. The post-change T4 gap is not measured.
+- **Decision:** M5 allowed two rebuilds before sticky exact. M6 supersedes this with a default transition after the first rebuild.
+- **Alternatives rejected:** Keep the M5 threshold, which permits another expensive rebuild; make requests sticky at admission, which sacrifices batching without evidence.
+- **Consequence:** M6 trades earlier B=1 decoding for fewer repeat rebuild stalls; sticky mode remains exact and persistent.
+- **Proof:** `two_clocks/guard.py`, `_tier3`; `tier3_count`, `exact_sticky_requests`, and `guard_tier3_total`. The M5 measurements motivate this; the M6 T4 gap is not measured.
 
 ### ADR 16 — Three-pass commits and prefill isolation
 
@@ -236,6 +240,52 @@ margin table is not calibrated for the judged T4.
 - **Alternatives rejected:** Keep width 8 and do model work for idle rows; decode every request at B=1 and give up shared weight reads.
 - **Consequence:** KV writes scatter to the correct slot and reads gather in batch order; margins still guard every batched candidate, and the compact path does not claim a measured T4 speedup.
 - **Proof:** `two_clocks/kv_pool.py`, `SlotDecodeLayer.update`; `decode_rows` versus padded width 8, `decode_batch_rows_hist`, and exact-token parity in `tests/test_compact_decode.py`.
+
+### ADR 18 — Demote to sticky exact after one rebuild
+
+- **Context:** In the 2026-12-08 participant T4 run on merged M5, nine tier-3 steps used `3260.4 ms` of guard time; one request rebuilt at `d=6` and again at `d=17` under the prior threshold. The six slowest steps blocked every row in their step.
+- **Decision:** Default `tier3_sticky_after=1` in both `EngineConfig` and `Guard`, so the first rebuild transitions the request to persistent exact decoding.
+- **Alternatives rejected:** Keep the old multi-rebuild threshold, which permits another expensive rebuild; make all requests sticky at admission, which loses batching without evidence.
+- **Consequence:** Fewer repeat rebuilds are expected, at the cost of less batching after a single drift event. Exactness is unchanged. The latency/gap effect is a hypothesis.
+- **Proof:** `two_clocks/config.py`, `two_clocks/guard.py`; `tier3_count`, `exact_sticky_requests`, `guard_tier3_total`, `guard_tier3_forwards`, and per-step `step_wall_ms`. M6 T4 effect is unverified.
+
+### ADR 19 — Force exact replay at the drift cap
+
+- **Context:** The same trace showed replay cost rising with drift: about `55 ms` per position; `d=4` cost `290.1 ms`, `d=8` cost `351.6 ms`, and `d=17` cost `923.9 ms`.
+- **Decision:** Default `tier3_replay_cap=4`; at `d >= 4`, skip both tier 1 and tier 2 and route directly to exact tier 3. `0` disables the cap.
+- **Alternatives rejected:** Leave replay distance unbounded, which allows stalls to grow; choose a smaller cap, which risks replacing ordinary tier-2 work with more full rebuilds.
+- **Consequence:** One stall is expected to stop growing past the configured threshold before exact repair; exact replay remains the authority. The cap's latency effect is a hypothesis.
+- **Proof:** `two_clocks/engine.py`, pass 1 and pass 2a; per-step `d`, `tier2_total`, `tier3_total`, `guard_tier3_forwards`, and `step_wall_ms`. The participant must rerun on T4 to verify the effect.
+
+## Milestone 6 — 60-second walkthrough and live-check prompts
+
+Walkthrough: “The M5 T4 trace was exact, but Pressure p95 worst gap rose from
+`375.5` to `1053.8 ms`. Nine tier-3 rebuild steps consumed `3260.4 ms` of guard
+time, and one request rebuilt at `d=6` and `d=17`. M6 makes two targeted
+changes: it demotes a request to sticky exact after one rebuild, and routes
+`d >= 4` past tier 1 and tier 2 directly to exact replay. The cache and
+oracle-exact rebuild authority do not change. This should reduce repeat and
+long replay stalls; the predicted Pressure p95 worst gap is roughly
+`330–500 ms`, but that is a hypothesis, not a measurement. It is unverified
+until the participant reruns on T4. I would show the exact per-step timestamps
+and counters from that fresh run before claiming an effect.”
+
+Live-check code walkthrough questions (use a fresh participant T4 trace; do not
+invent an M6 outcome):
+
+1. **Sticky transition:** Show `Guard._tier3` and the `tier3_sticky_after=1`
+   config path. Which request's first tier-3 rebuild timestamp is followed by
+   its `exact_sticky_requests` increment, and what later `tier3_total` proves
+   it did not rebuild again?
+2. **Replay cap:** Show `engine.py` pass 1 and pass 2a. Which step first has
+   `d >= 4`, and do that step's `tier2_total`, `tier3_total`, and
+   `guard_tier3_forwards` prove the row went directly to tier 3? Quote its
+   timestamp and `step_wall_ms` from the trace.
+3. **Tail effect:** Show a pressure stream's commit timestamps alongside the
+   rebuild step's `step_wall_ms` and `guard_tier3_forwards`. What exact
+   timestamp and `req_max_gap_engine_ms` establish the gap, and how do
+   `exact_sticky_requests` and `tier3_total` explain the scheduler/cache
+   decision's effect without confusing M5 measurements with M6 results?
 
 # 5-minute live technical check walkthrough
 
@@ -359,9 +409,12 @@ are not verified.
 ### 14. Why aren't the five CUDA tests a passing result?
 
 They were skipped because this machine has no GPU; a skip is not GPU evidence.
-Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the current CPU suite
-is `489 passed, 5 skipped`. The skips are CUDA-gated, so the CPU pass does not
-verify T4 row invariance or the M5 T4 rerun.
+Open `tests/test_cuda_gated.py` and `tests/conftest.py`; the suite collects 496
+tests (`491` CPU tests and `5` CUDA-gated skips). The full run reports 491
+passes and zero failures; the two tier-ordering fixtures set
+`tier3_replay_cap=0` because they measure the plain tier-1/tier-2/tier-3
+timeline, and the cap has its own test. Collection and CPU passes do not verify
+T4 row invariance or the M6 T4 rerun.
 
 ### 15. What is measured for prefix reuse and exactness overall?
 
@@ -437,8 +490,8 @@ and the logits-to-request reference use batch order, while KV scatters/gathers
 through that map. Every batched candidate still needs the margin guard; tier 2
 and tier 3 remain oracle-shaped. Open `two_clocks/kv_pool.py` and
 `two_clocks/engine.py`; point to `decode_rows`, the per-step exact emits, and
-`exact_fraction = 1.000` in the participant T4 sample. The full M5 T4 rerun
-is still pending.
+`exact_fraction = 1.000` in the participant T4 sample. M6 has not been run on
+T4; its rerun and all unmeasured T4 gates remain not verified.
 
 ### 24. What would make you revert the 1.15 margin?
 
