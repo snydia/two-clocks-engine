@@ -39,6 +39,9 @@ class EngineConfig:
     # Force the exact replay before a row drifts further than this many
     # positions, which bounds the cost of one stall.  0 disables the cap.
     tier3_replay_cap: int = 0
+    # Long generations almost certainly drift and trigger a Tier-3 rebuild;
+    # route them straight to exact_mode at admission. 0 disables.
+    exact_mode_min_output_tokens: int = 33
     compact_decode: bool = True
     prefix_budget_bytes: int = 1 << 30
     paranoid: bool = False

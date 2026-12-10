@@ -205,6 +205,11 @@ class TwoClocksEngine:
     ) -> tuple[ReqState, Any] | None:
         """Admit one request and return its full-hit first-token tensor."""
         req.n_chunks = len(chunk_bounds(req.P))
+        if (
+            self.cfg.exact_mode_min_output_tokens > 0
+            and req.n_out >= self.cfg.exact_mode_min_output_tokens
+        ):
+            req.exact_mode = True
 
         self.telemetry.prefix_lookups += 1 if self.trie.enabled else 0
         nodes = (
@@ -509,24 +514,8 @@ class TwoClocksEngine:
                 else:
                     deferred.append((slot, req, margin, d))
 
-            # Pass 2b: only after every tier-2 commit, rebuild the rejected
-            # rows.  No ready token waits behind a tier-3 rebuild.
-            for slot, req, margin, d in deferred:
-                guard_start = time.perf_counter()
-                token = self.guard.resolve_tier3(req)
-                guard_ms += (time.perf_counter() - guard_start) * 1000.0
-                tier3_count += 1
-                fallbacks.append(
-                    {
-                        "rid": req.rid,
-                        "tier": 3,
-                        "margin": margin,
-                        "d": int(d),
-                    }
-                )
-                self._commit(req, token, step_commits, emit, emits)
-
-        # 8. Exact-mode decoders, one B=1 oracle forward each, in slot order.
+        # 8. Exact-mode decoders run BEFORE tier-3 rebuilds so already-exact
+        # streams never freeze behind another row's rebuild.
         if exact_rows:
             exact_start = time.perf_counter()
             for _slot, req in exact_rows:
@@ -543,6 +532,24 @@ class TwoClocksEngine:
             exact_ms = (time.perf_counter() - exact_start) * 1000.0
             self.telemetry.on_decode(0, len(exact_rows), exact_ms)
             decode_ms += exact_ms
+
+        # Pass 2b: rebuild at most 1 rejected row per step to prevent
+        # multi-row tier-3 pile-ups from stalling steady streams.
+        if self.cfg.batched_decode and live_rows and deferred:
+            slot, req, margin, d = deferred[0]
+            guard_start = time.perf_counter()
+            token = self.guard.resolve_tier3(req)
+            guard_ms += (time.perf_counter() - guard_start) * 1000.0
+            tier3_count += 1
+            fallbacks.append(
+                {
+                    "rid": req.rid,
+                    "tier": 3,
+                    "margin": margin,
+                    "d": int(d),
+                }
+            )
+            self._commit(req, token, step_commits, emit, emits)
 
         # 9. Prefill budget and the chunk loop.  Count the requests still in
         # DECODE after the decode passes, so requests that finished in this
