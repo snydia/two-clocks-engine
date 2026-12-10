@@ -38,8 +38,8 @@ class EngineConfig:
     tier3_sticky_after: int = 1
     # Force the exact replay before a row drifts further than this many
     # positions, which bounds the cost of one stall.  0 disables the cap.
-    tier3_replay_cap: int = 4
-    compact_decode: bool = True
+tier3_replay_cap: int = 0
+compact_decode: bool = True
     prefix_budget_bytes: int = 1 << 30
     paranoid: bool = False
     trace_path: str | None = None
